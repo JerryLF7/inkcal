@@ -4,6 +4,8 @@
 > 事实来源：`web/server.py`、`src/db.py`、`web/ui/src/**`（截至 2026-09-30）。文档与代码冲突时以代码为准，并回来改本文。
 > 项目规则见根目录 `AGENTS.md`，尤其 §1「绝对边界」，实现客户端时同样适用。
 >
+> **实现进度（0.32，2026-12-05）**：**换用正式应用图标（可颂墨拓，纸底 `#F4EFE6` / 墨色 `#3A2A1F`）**，无行为变更。Android 侧为自适应图标：带拓印纹理的透明前景 `ic_launcher_foreground` + 安卓 13 主题图标用的填实剪影 `ic_launcher_monochrome` + `values/ic_launcher_background` 纸底纯色，可颂外接圆按安卓标准圆（108dp 画布 / 72dp 可见区 / 52dp 直径）居中；模板遗留的 `drawable/ic_launcher_{foreground,background}.xml` 已删除（别再引回，会覆盖成绿色机器人）。网页端新增 `web/ui/public/` 的 favicon / apple-touch-icon / 192·512 图标 / `site.webmanifest`，由 Vite 构建复制进 `web/static/`。详见 §2。
+>
 > **实现进度（0.31，2026-11-25）**：**修复冷启动自动刷新极慢与启动偶发 `HTTP 404` 退回填地址页两个线上问题**。① 冷启动固定只拉最近 7 天（~15 KB，不再被历史上翻过 73–365 天留下的 `earliestLoaded` 拖成 147 KB / 5 秒慢请求），落盘缓存同步裁剪到最近 7 天窗口；`/api/dates` 改为并行拉取不阻塞首屏渲染；冷启动刷新显示顶部转圈指示并防 `loadMore` 抢占 `seq`；置顶锚点升级为「日期 + 首条 assetId」覆盖同日新餐。② 新增 `ProxyRetryInterceptor`（仅对幂等 `GET` 请求，命中 `frps` 半开死连接池吐出的 HTML 404 或 `502/503/504` 时短退避自动重试最多 6 次）与 `probe()` 瞬时 `IOException` 重试；`SetupScreen` 在已保存服务器地址但瞬时连不上时改显简洁的「暂时无法连接服务器 + 重试」，不再误把人踢回首次启动填地址表单。新增 `domain/StartupPolicy.kt` + 6 个单测（共 18 类 109 例）。
 >
 > **实现进度（0.30，2026-11-23）**：**详情页拆为独立 `MealDetailActivity`，由 Android 系统原生接管跨 Activity 预测性返回**。0.28～0.29 在单 Activity 内用 Compose 手写两阶段动画仍存在淡出僵硬与圆角无法匹配各机型物理屏幕的问题；现彻底删除手写覆盖层状态机（`AospBackOverlay.kt` / `PredictiveBackMath.kt`），将详情页升级为独立 `MealDetailActivity`（不注册任何 `BackHandler` / `PredictiveBackHandler`），由系统 WindowManager Shell 原生渲染跨 Activity 预测性返回——自动匹配真机物理屏幕圆角、系统/ROM 原生惯性曲线、底页视差与暗化遮罩。记录页与 Calo 聊天页统一通过 `MealDetailActivity.newIntent()` 打开；写操作跑在 `AppContainer.appScope` 上保证离开页面不取消请求（§3.3），并通过 `dataSignal.bump()` 与 `globalMessages` 联动首页刷新与 Snackbar 提示；窗口主题 `Theme.Inkcal` 改为深色基类 `android:Theme.Material.NoActionBar` 防止切换闪白。新增 `domain/DetailRefresh.kt` + 3 个单测（共 17 类 103 例）。见 §8.4 / §16.1 / §16.4。
@@ -71,6 +73,8 @@
 - 7 GB 内存偏紧：设 `org.gradle.jvmargs=-Xmx2g`，验证以真机 `adb install` 为主，模拟器为辅。
 - agent 无法点真机。每个里程碑交付可安装的 debug APK，由用户试用；同时用 JVM 单元测试覆盖纯逻辑（§12）。
 - 目录：新建 `android/`，与 `web/` 平级，不动 `web/ui`、`web/static`。`.gitignore` 加 `android/.gradle`、`android/**/build`、`local.properties`、`*.jks`。
+
+**应用图标（2026-12-05 起，可颂墨拓）**：自适应图标由 `res/mipmap-*/ic_launcher_foreground.webp`（拓印纹理、透明底）、`res/mipmap-*/ic_launcher_monochrome.webp`（安卓 13 主题图标的填实剪影）和 `res/values/ic_launcher_background.xml` 的纸底 `#F4EFE6` 组成，可颂外接圆按安卓标准圆（108dp 画布 / 72dp 可见区 / 52dp 直径）居中；旧密度位图 `ic_launcher` / `ic_launcher_round` 同包保留（minSdk 26 实际走自适应图标）。模板遗留的 `res/drawable/ic_launcher_{foreground,background}.xml` 已删除，**不要从 Android Studio 模板重新引回**（会覆盖成绿色机器人）。`android/play-store/ic_launcher-playstore-512.png` 为上架商店用图；iOS 与 Icon Composer 分层文件本项目未纳入（无 iOS 客户端）。
 
 ## 3. 服务器连接与认证
 
@@ -541,6 +545,7 @@ android/
 | 33 | 选择照片：非食物照片可选 | §8.5(a) | 是 | ✅ 0.25（原先置灰 + `toggle()` 早退，堵死了 SigLIP2 误杀的唯一补救通道） |
 | 34 | 选择照片：显示全量照片 | §8.5(a) | 是 | ✅ 0.26（已入库的遮罩标「已入库」，其余正常可选；不再显示非食物角标） |
 | 35 | 冷启动 7 天快刷 + 启动 404/反代死连接透明重试 | §3.2 / §8.1 | 是 | ✅ 0.31（冷启动固定拉最近 7 天 + 并行 `/api/dates` + 顶部刷新指示 + 缓存 7 天裁剪 + 同日置顶锚点；`ProxyRetryInterceptor` 透明排空 `frps` HTML 404 死连接池；已配地址连不上时改显重试页不再踢回填地址表单） |
+| 36 | 应用图标（可颂墨拓） | §2 | 是 | ✅ 0.32（自适应图标：拓印前景 + 纸底 `#F4EFE6` + 安卓 13 单色主题剪影；旧密度位图同步替换；模板 drawable 已删除。网页端同批换 favicon / apple-touch-icon / PWA manifest） |
 ## 15. 建议实施顺序
 
 1. ✅ 0.1 搭环境与空壳（三 Tab、主题、Base URL、登录、OkHttp + cookie）。里程碑 A：能登录并拉到 /api/data-version。

@@ -139,7 +139,8 @@ GitHub 推送后，Vercel 可能因发现 `web/ui/package.json` 与 Vite 自动�
 | `web/server.py` | Flask API、可选认证、图片代理、手动上传、相册选择、聊天 API；根路由 `/` 提供 Vue UI，`/app/` 重定向到 `/` |
 | `web/ui/` | 新 Vue 3 + Vite 源码 |
 | `web/ui/src/components/ChatPane.vue` | Calo 聊天主体：会话/消息状态、发送、输入框；三块子视图已拆出（2026-09-30）：`ToolSteps.vue`（过程层折叠步骤链，props: `tools`）、`ChatArtifact.vue`（产物层单个工具结果卡片，含分流规则 `recordsArtifactVisible` 与删除确认卡请求；props: `tool`/`msg`，emit `open`）、`SessionDrawer.vue`（历史会话抽屉，props: `sessions`/`currentId`，emit `close`/`create`/`select`）。会话状态仍全部由 ChatPane 持有 |
-| `web/static/` | Vue 生产构建产物（`index.html` + `assets/`）；**需要与源码一同提交** |
+| `web/ui/public/` | Web 图标源：`favicon.ico` / `favicon-32.png` / `apple-touch-icon.png` / `icon-192.png` / `icon-512.png` / `site.webmanifest`（纸底 `#F4EFE6` 墨色可颂）。Vite 构建时原样复制到 `web/static/` 根目录，Flask 的 `static_url_path=""` 直接以 `/favicon.ico`、`/site.webmanifest` 提供；`web/ui/index.html` 的 `<link rel="icon|apple-touch-icon|manifest">` 与 `theme-color #171210` 必须与之对应。改图标只改 `web/ui/public/` 再构建，别只改 `web/static/` 里的副本 |
+| `web/static/` | Vue 生产构建产物（`index.html` + `assets/` + `public/` 复制来的图标）；**需要与源码一同提交** |
 | `docs/prototypes/two-tab-proto.html` | 已交付、已确认的 UI 原型；不要再重画 |
 
 ### Android 客户端（`android/`，2026-09-30 起）
@@ -149,13 +150,15 @@ GitHub 推送后，Vercel 可能因发现 `web/ui/package.json` 与 Vite 自动�
 | `android/` | 原生 Android 客户端，**独立 Gradle 根**（AGP 9.0.1 / Kotlin 2.3.20 / Compose BOM 2026.03.01 / Gradle 9.1.0 / Navigation 3），与 `web/` 平级；不共享 Python 或 Vue 代码，只调 Flask API |
 | `docs/android-app-spec.md` | 客户端实现规格（API 契约、页面行为、验收清单）；改客户端前先读它，代码与文档冲突时以代码为准并回来改文档 |
 
-当前状态（0.31，2026-11-25）：**首期功能已全部完成**，当前在做 **M3 规范对齐工程**——**不是重写**：组件层本来就是 material3 组件（`NavigationBar` / `TopAppBar` / `Card` / `AlertDialog` / `ModalBottomSheet` / `SegmentedButton` / `PullToRefreshBox` / `DatePickerDialog`），动态取色已开，字体基本走 `Typography` 令牌；差距集中在**动效、导航层级语义、反馈层、令牌化与少数交互细节**。审计结论、8 个阶段、无障碍待办、**已复核撤回的建议**（别再提：设置页改 `ListItem`、选择照片页「返回键先退选择态」、加 `enableOnBackInvokedCallback`、在单 Activity 内靠 Nav3 `predictivePopTransitionSpec` 或手写 `PredictiveBackHandler` 模拟跨页预测性返回）以及平台事实（预测性返回 / 共享元素 / 动效令牌）都在 `docs/android-app-spec.md` §16——**改客户端前先读那一节**。已拍板前提：**只做深色界面，不做浅色**。
+当前状态（0.32，2026-12-05）：**首期功能已全部完成**，当前在做 **M3 规范对齐工程**——**不是重写**：组件层本来就是 material3 组件（`NavigationBar` / `TopAppBar` / `Card` / `AlertDialog` / `ModalBottomSheet` / `SegmentedButton` / `PullToRefreshBox` / `DatePickerDialog`），动态取色已开，字体基本走 `Typography` 令牌；差距集中在**动效、导航层级语义、反馈层、令牌化与少数交互细节**。审计结论、8 个阶段、无障碍待办、**已复核撤回的建议**（别再提：设置页改 `ListItem`、选择照片页「返回键先退选择态」、加 `enableOnBackInvokedCallback`、在单 Activity 内靠 Nav3 `predictivePopTransitionSpec` 或手写 `PredictiveBackHandler` 模拟跨页预测性返回）以及平台事实（预测性返回 / 共享元素 / 动效令牌）都在 `docs/android-app-spec.md` §16——**改客户端前先读那一节**。已拍板前提：**只做深色界面，不做浅色**。
 
 包名 `com.jerrylf.inkcal`；`domain/` 与 `data/` 共 18 个测试类、109 个 JVM 单测，`cd android && ./gradlew :app:testDebugUnitTest`。首期之外只剩 §8.8（分享入口、桌面小组件）。页面行为与逐版历史见 `docs/android-app-spec.md`（头部进度摘要、§8.x、§14 的逐项「进度」列）——客户端的权威记录在那边，本文不重复。三条容易被「优化」掉的护栏：① 判断记录页「用户有没有滚离顶部」只能看 `isScrollInProgress` 期间的位移，直接读 `firstVisibleItemIndex` 会把 LazyColumn 的重排误判成用户翻页，置顶锚点需同时含日期与首条记录 `assetId`（§8.1）；② 冷启动只拉并只落盘最近 7 天窗口且并行拉 `/api/dates`——若把历史翻过的 `earliestLoaded` 永久写盘并每次冷启动全量重拉，会滚成百 KB / 5 秒慢请求（2026-11-23 实测 73 天 147 KB）；③ `AppRepository.httpClient` 的 `ProxyRetryInterceptor` 仅对幂等 `GET` 在命中反代/FRP 半开死连接池吐出的 HTML `404`（Flask `/api/*` 绝不返回 HTML）或 `502/503/504` 时自动短退避重试，勿当冗余删掉，且 `SetupScreen` 在已保存地址却连接失败时必须显示重试页而非首启填地址表单（2026-11-25 实测）。
 
 详情页是独立 **`MealDetailActivity`**（`MealDetailActivity.kt` + `ui/records/MealDetailViewModel.kt`，由记录页与 Calo 聊天页统一通过 `MealDetailActivity.newIntent(...)` 启动），**刻意不注册任何 `BackHandler` / `PredictiveBackHandler`**——这样 Android 系统 WindowManager Shell 会原生接管跨 Activity 预测性返回，自动匹配真机物理屏幕圆角、系统/ROM 惯性曲线与底页视差（0.18～0.29 在单 Activity 内先后试过 Nav3 `predictivePopTransitionSpec` 与 Compose 手写两阶段覆盖层，前者受限于单时间轴、后者无法匹配真机屏幕圆角且手感僵硬，已全部移除，详见 `docs/android-app-spec.md` §16.4）。三条护栏：① 严禁在 `MealDetailActivity` 中加返回拦截，否则系统跨 Activity 预测性返回立即失效；② `themes.xml` 的 `Theme.Inkcal` 必须继承深色 `android:Theme.Material.NoActionBar`，否则跨 Activity 切换首帧会闪白；③ 详情内慢写操作（重新分析 / 删整餐 / 单张移除）跑在 `AppContainer.appScope` 上以防离开页面取消请求，完成后靠 `dataSignal.bump()` 刷新首页、关页提示经 `AppContainer.globalMessages` 投递回首页 `SnackbarHost`。
 
 Inset 约定（2026-10-03 修复顶栏空白后拍板）：MainScaffold 的 Scaffold 已把状态栏 inset 消化进 innerPadding，页面内嵌的 TopAppBar 必须显式 `windowInsets = WindowInsets(0, 0, 0, 0)`，否则状态栏高度被垫两次、标题与列表之间出现大段空白。全屏 Dialog（选择照片）不经 Scaffold padding，其 TopAppBar 保留默认 inset。
+
+应用图标（2026-12-05 起）：可颂墨拓图标，纸底 `#F4EFE6` / 墨色 `#3A2A1F`。自适应图标 = `mipmap-*/ic_launcher_foreground.webp`（带拓印纹理、透明底）+ `mipmap-*/ic_launcher_monochrome.webp`（安卓 13 主题图标用的填实剪影）+ `values/ic_launcher_background` 纯色；可颂外接圆按安卓标准圆（108dp 画布 / 72dp 可见区 / 52dp 直径 ≈ 可见宽度 72.2%）居中。**旧的模板 `drawable/ic_launcher_foreground.xml` 与 `drawable/ic_launcher_background.xml` 已删除，别从 Android Studio 模板重新引回**（会把图标覆盖成绿色 Android 机器人）；`android/play-store/ic_launcher-playstore-512.png` 是上架商店用图。
 
 **选择照片页展示全量照片，只有「已入库」的置灰**（2026-11-05 拍板）：`/api/album-photos` 不再过滤已处理照片，改为带 `processed` 字段返回该日全部照片（`ignored_assets` 仍隐藏——那是用户主动删除的决定）；客户端给 `processed` 的格子盖遮罩标「已入库」且不可选，其余一律正常可选、**不加任何角标**（`classified_non_food` 只在数据里保留，不在 UI 呈现）。两条理由一起记：① 相册残缺会让用户分不清「这天只拍了三张」和「另外几张被系统吃掉」，也看不出某张到底处理过没有；② SigLIP2 会误杀真餐（2026-11-04 麦当劳套餐照 0.286 < 0.35），「用户主动从相册选图」是唯一允许绕过本地过滤的补救通道（§1 绝对边界），任何置灰或「非食物」标记都会把这条通道关死。真实非食物仍由 Luna/Gemini 二次判定返回 `not_food`。
 
