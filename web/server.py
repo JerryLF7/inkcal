@@ -637,6 +637,7 @@ def api_manual_upload():
         model=os.getenv("GEMINI_MODEL", "gemini-3-flash-preview"),
     )
     result = analyzer.analyze(image_bytes)
+    model_used = getattr(analyzer, "last_model_used", None)
     analyzer.close()
     if is_non_food(result):
         return jsonify({"error": "not food", "detail": "not real food"}), 422
@@ -658,6 +659,7 @@ def api_manual_upload():
         "fat_g": result.get("fat_g", 0),
         "confidence": result.get("confidence", "low"),
         "analyzed_at": datetime.now(HKT).isoformat(),
+        "model_used": model_used,
     }
     if image_path:
         record["replacement_image"] = image_path

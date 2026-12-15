@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from src.calorie_analyzer import get_reasoning_effort, is_failed_result, is_non_food
+from src.calorie_analyzer import is_failed_result, is_non_food
 
 logger = logging.getLogger("inkcal.agent_tools")
 
@@ -180,6 +180,21 @@ def analyze_with_gemini(args: dict, deps: dict) -> dict:
             "analyze_with_gemini: %d images -> meal=%s calories=%s",
             len(images), result.get("meal"), result.get("calories"),
         )
+        # 模型没给出可用估算 = 工具失败，**不是**「非食物」。必须显式区分：
+        # 旧实现照样返回 ok:True 的空 result，Luna 按契约把它写成 skip，
+        # 照片进 classified_non_food 后被 cron 永久忽略（2026-11-21 午餐事故）。
+        if is_failed_result(result):
+            logger.error("analyze_with_gemini: no usable estimate -> tool error")
+            return {
+                "ok": False,
+                "error": "analysis_failed",
+                "detail": "模型调用失败或未返回可用估算，禁止据此判为非食物；"
+                          "请把这些照片排除在 decisions 之外，系统会重试。",
+            }
+        # 记录这批照片本次实际命中的模型（主模型或 fallback），供落库用
+        remember = getattr(analyzer, "remember_model_for_assets", None)
+        if callable(remember):
+            remember(asset_ids)
         return {"ok": True, "result": result}
     except Exception as e:
         logger.error("analyze_with_gemini failed: %s", e)
@@ -232,6 +247,8 @@ def _gemini_multi_image(analyzer, images: list[bytes], prompt: str) -> dict:
         "5. 估算保持保守：按常见份量常识，不放大也不缩小。\n"
         "6. 若发现是截图、包装、菜单、海报、绘画、屏幕里的食物等非真实食物，"
         "所有数值置 0 且 meal=\"not real food\"、meal_detail=\"\"。"
+        "注意：真实餐食照片里同时出现包装袋、餐盘垫纸、收据或餐具时，"
+        "主体仍是真实食物，必须照常估算，不得因为看到包装就整张判为非食物。"
         "\n"
         "标题规则（必须遵守）：meal 是卡片标题——10 字以内的餐型/形态概括"
         "（如「中式外卖盒饭」「海带猪蹄汤配米饭」），不要把菜品清单堆进去；"
@@ -266,16 +283,17 @@ def _gemini_multi_image(analyzer, images: list[bytes], prompt: str) -> dict:
     for img in images:
         b64 = base64.b64encode(img).decode("utf-8")
         mime = detect_image_mime(img)
-        data_url = f"{mime};base64,{b64}"
+        data_url = f"data:{mime};base64,{b64}"
         content.append({"type": "image_url", "image_url": {"url": data_url}})
 
-    r = analyzer._client.chat.completions.create(
-        model=analyzer.model,
+    # 走 analyzer._complete，主模型失败时自动切 GEMINI_FALLBACK_MODEL；
+    # 直接调 _client 会绕过备用模型与统一重试。
+    r = analyzer._complete(
         messages=[{"role": "user", "content": content}],
-        temperature=0.2,
-        response_format={"type": "json_object"},
-        reasoning_effort=get_reasoning_effort(),
+        label="analyze_with_gemini",
     )
+    if r is None:
+        raise RuntimeError("all configured models failed")
     return analyzer._parse_response(r)
 
 
@@ -487,7 +505,7 @@ def add_record(args: dict, deps: dict) -> dict:
     """Add a manual food record via Gemini text-based calorie analysis."""
     from datetime import datetime, timezone, timedelta
     from src import db
-    from src.calorie_analyzer import CalorieAnalyzer
+    from src.calorie_analyzer import CalorieAnalyzer, model_used_for
 
     description = str(args.get("description", "")).strip()
     if not description:
@@ -550,6 +568,7 @@ def add_record(args: dict, deps: dict) -> dict:
         "fat_g": analysis.get("fat_g", 0),
         "confidence": analysis.get("confidence", "low"),
         "analyzed_at": now_hkt.isoformat(),
+        "model_used": model_used_for(analyzer),
         "merged_into": None,
         "emoji": analysis.get("emoji", "") or "",
     }

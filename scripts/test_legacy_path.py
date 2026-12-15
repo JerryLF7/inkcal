@@ -62,4 +62,15 @@ for meal in ("not real food", "unknown"):
     main._legacy_analyze_single(item(aid), FakeAnalyzer({"meal": meal}), run_id="r")
     ok(db.get_record_by_asset_id(aid) is None, f"'{meal}' creates no record")
 ok("gemini_rejected" in events(), "gemini_rejected event emitted")
+
+# 模型调用失败（空结果）≠ 非食物：绝不能进 classified_non_food，
+# 否则 cron 的 load_ignored() 会把它当永久忽略，一次上游 429 就永久漏餐
+#（2026-11-20/21 午餐事故）。
+main._legacy_analyze_single(item("fail1"), FakeAnalyzer({}), run_id="r")
+ok(db.get_record_by_asset_id("fail1") is None, "failed analysis creates no record")
+ok("fail1" not in db.get_classified_non_food(),
+   "failed analysis NOT cached as non-food (would be permanent)")
+ok("analysis_failed" in events(), "analysis_failed event emitted instead")
+ok("n-unk" not in db.get_classified_non_food(),
+   "'unknown' result also stays pending, not cached")
 print(f"{passed} checks passed")

@@ -10,6 +10,8 @@ IMPORTANT — reject non-real-food images. Return all-zero values (calories=0, p
 
 Only analyze REAL food that was directly photographed with a camera — a meal, dish, or ingredients physically in front of the lens.
 
+Clarification: a real meal may sit next to packaging, a receipt, a printed tray liner, or tableware — that is still a real-food photo and must be analyzed normally. Reject only when the image itself is *of* packaging/poster/menu/screenshot, i.e. no actual meal is in front of the lens. Do not zero out a meal just because branded bags or wrappers are visible.
+
 If it IS real food, return a JSON object with EXACTLY these fields:
 {
   "meal": "short Chinese title, at most 10 characters, naming the meal type or form (e.g. 中式外卖盒饭, 海带猪蹄汤配米饭, 汤面) — do NOT list every dish here",

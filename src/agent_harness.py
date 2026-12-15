@@ -123,6 +123,10 @@ class AgentHarness:
         # gemini_analyzer, image_getter, assets)
         self._deps = deps or {}
         self._tools = _to_responses_tools(TOOL_SCHEMAS)
+        # asset_ids whose analyze_with_gemini call failed (model/upstream
+        # error). Such photos must NOT be settled as skip/non-food — see
+        # run() below (2026-11-21 午餐事故).
+        self._analysis_failed: set[str] = set()
 
     # ── public API ────────────────────────────────────────────────────
 
@@ -143,6 +147,7 @@ class AgentHarness:
         # Store batch assets + getter in deps so tools can access them
         self._deps["assets"] = assets
         self._deps["image_getter"] = image_getter
+        self._analysis_failed = set()
 
         # Resend the full accumulated history every round: previous_response_id
         # is IGNORED by the current endpoint (HTTP 200, no context carried), so
@@ -199,6 +204,7 @@ class AgentHarness:
                 # Hard safety net: all-zero / not-real-food results must be
                 # skip, regardless of what Luna decided (todo-2 guarantee).
                 decisions = enforce_zero_skip(decisions)
+                decisions = self._drop_failed_analysis_decisions(decisions)
                 logger.info(
                     "Luna decisions: %d total (actions=%s)",
                     len(decisions),
@@ -237,6 +243,28 @@ class AgentHarness:
                     "image_url": f"data:{mime};base64,{b64}",
                 })
         return {"role": "user", "content": content}
+
+    def _drop_failed_analysis_decisions(self, decisions: list[Decision]) -> list[Decision]:
+        """丢掉「因为模型调用失败才 skip」的决策，让照片保持待处理。
+
+        模型/上游故障是系统错误，不是「这不是食物」。若把这种 skip 落库，
+        照片会写进 classified_non_food，cron 之后永远不再碰它
+        （2026-11-20/21 连续两次午餐事故）。被丢掉的照片不进入 covered，
+        调用方会走兜底路径；兜底也失败时它仍是 pending，下一轮 cron 自动重试。
+        """
+        if not self._analysis_failed:
+            return decisions
+        kept: list[Decision] = []
+        for d in decisions:
+            if (d.action == "skip" and d.asset_ids
+                    and all(aid in self._analysis_failed for aid in d.asset_ids)):
+                logger.warning(
+                    "丢弃分析失败导致的 skip 决策: %s（保持待处理）",
+                    [aid[:8] for aid in d.asset_ids],
+                )
+                continue
+            kept.append(d)
+        return kept
 
     def _extract_output_text(self, resp) -> str:
         """Join all output_text parts across the response's message items."""
@@ -301,6 +329,13 @@ class AgentHarness:
 
         logger.info("tool call: %s(%s)", name, json.dumps(args, ensure_ascii=False)[:200])
         result = call_tool(name, args, self._deps)
+        if name == "analyze_with_gemini" and isinstance(args.get("asset_ids"), list):
+            ids = {aid for aid in args["asset_ids"] if isinstance(aid, str)}
+            if result.get("ok"):
+                # 重试成功要把失败标记撤掉，否则后续有效决策会被误丢
+                self._analysis_failed -= ids
+            else:
+                self._analysis_failed |= ids
         # Keep results bounded WITHOUT breaking JSON validity
         # (bounded lists are more useful than truncated strings).
         return _bounded_result(result)

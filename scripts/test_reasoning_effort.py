@@ -93,10 +93,13 @@ def main():
         print("\n── 7. 每条 Gemini 调用路径都要真的传参 ──")
         analyzer_src = (REPO_ROOT / "src" / "calorie_analyzer.py").read_text(encoding="utf-8")
         tools_src = (REPO_ROOT / "src" / "agent_tools.py").read_text(encoding="utf-8")
-        check("calorie_analyzer 的 3 个调用点都传（analyze/reanalyze/analyze_text）",
-              analyzer_src.count("reasoning_effort=get_reasoning_effort()") == 3)
-        check("agent_tools 多图路径也传",
-              tools_src.count("reasoning_effort=get_reasoning_effort()") == 1)
+        check("calorie_analyzer 统一在 _complete 里传 reasoning_effort",
+              analyzer_src.count("reasoning_effort=get_reasoning_effort()") == 1)
+        check("analyze/reanalyze/analyze_text 三条路径都走 _complete",
+              analyzer_src.count("self._complete(") == 3)
+        check("agent_tools 多图路径走 analyzer._complete（不绕过备用模型）",
+              "analyzer._complete(" in tools_src
+              and "analyzer._client.chat.completions.create" not in tools_src)
     finally:
         env_file.DOTENV_PATH = original_path
         if saved_env is not None:

@@ -71,6 +71,7 @@ cd android && ./gradlew :app:testDebugUnitTest
 
 # 现有回归与语法检查
 PYTHONPATH=. venv/bin/python scripts/test_reasoning_effort.py
+PYTHONPATH=. venv/bin/python scripts/test_model_fallback.py
 PYTHONPATH=. venv/bin/python scripts/test_food_threshold.py
 PYTHONPATH=. venv/bin/python scripts/test_contract_parse.py
 PYTHONPATH=. venv/bin/python scripts/test_merge_groups.py
@@ -102,7 +103,7 @@ GitHub 推送后，Vercel 可能因发现 `web/ui/package.json` 与 Vite 自动�
 | `src/immich_client.py` / `src/photoprism_client.py` | 照片源客户端与时间解析 |
 | `src/food_detector.py` | SigLIP2 本地过滤（仅基础模型）；判定线由 `food_threshold()` / `grey_zone()` **每次调用现取**（读 `.env` 的 `FOOD_THRESHOLD`，默认 0.35），不是模块常量——改配置不用重启 |
 | `src/env_file.py` | 仓库根 `.env` 的直读解析（`raw_env`）。长驻进程靠它做到「改配置不重启」（`load_dotenv()` 只在启动时快照一次）；`food_detector.food_threshold()` 与 `calorie_analyzer.get_reasoning_effort()` 共用，测试用 `DOTENV_PATH` 隔离生产 `.env` |
-| `src/calorie_analyzer.py` | Gemini/OpenAI-compatible 视觉估算；推理强度由 `get_reasoning_effort()` 每次调用现取（读 `.env` 的 `GEMINI_REASONING_EFFORT`，默认 high），见 §7。单次请求超时 `REQUEST_TIMEOUT=180s`（SDK 默认 600s × 6 次尝试会把 run 锁一小时，期间 cron 全被单实例锁挡掉）；超时按可重试处理——`APITimeoutError` 的文案是 `Request timed out.`，只做 `"timeout" in msg` 匹配抓不到，等于静默丢结果 |
+| `src/calorie_analyzer.py` | Gemini/OpenAI-compatible 视觉估算；推理强度由 `get_reasoning_effort()` 每次调用现取（读 `.env` 的 `GEMINI_REASONING_EFFORT`，默认 high），主模型失败可切 `GEMINI_FALLBACK_MODEL`，见 §7。单次请求超时 `REQUEST_TIMEOUT=180s`（SDK 默认 600s × 6 次尝试会把 run 锁一小时，期间 cron 全被单实例锁挡掉）；超时按可重试处理——`APITimeoutError` 的文案是 `Request timed out.`，只做 `"timeout" in msg` 匹配抓不到，等于静默丢结果 |
 | `src/prompts/` | 提示词模板 `analyze.md` / `reanalyze.md` / `analyze_text.md`，`loader.py` 只做 `read_text`（2026-09-30 起无用户覆盖层、无内联兜底，文件缺失直接报错；改提示词就改仓库里的 `.md`） |
 | `src/pipeline_ops.py` | CLI 和 Web 共用的强制分析/重新分析业务路径；`analyze_asset` 也是 cron 降级路径（`main._legacy_analyze_single`）的唯一实现，记录行组装统一走 `_build_record`（`main.append_log` 亦委托它），`analyzer=` 参数可复用 cron 的共享 Gemini 客户端 |
 | `src/resolver.py` | CLI 记录指代解析：`--ref` / `--id` / `--last` / `--meal + --date` |
@@ -319,13 +320,14 @@ Inset 约定（2026-10-03 修复顶栏空白后拍板）：MainScaffold 的 Scaf
 ### 选型与设计沿革
 
 - **分类器**：最初用 moondream（~2s/张、误判多），换成 `prithivMLmods/Food-or-Not-SigLIP2`（CPU ~0.3s/张）。教训：特定分类任务用专门训练的模型，不用通用模型。
-- **LLM 兜底拒绝列表**：SigLIP2 之后仍会漏进截图、菜单、海报、包装。`prompts/analyze.md` 直接列出要拒绝的场景（比抽象描述有效，也比调阈值有效），Gemini 返回 `not real food` 即跳过。
+- **LLM 兜底拒绝列表**：SigLIP2 之后仍会漏进截图、菜单、海报、包装。`prompts/analyze.md` 直接列出要拒绝的场景（比抽象描述有效，也比调阈值有效），Gemini 返回 `not real food` 即跳过。但**真实餐食照片里同时出现包装袋、餐盘垫纸、收据或餐具不算非食物**——2026-11-20 gpt-6.2-sol 把麦当劳托盘照整张判成「包装照」，该边界已写进 `analyze.md` 与 `agent_tools` 的 task_frame；删掉会让备用模型静默漏记真餐。
 - **替换图片的 pHash 匹配**（`ImmichClient`）：上传图一定来自 Immich，不落本地。取上传图 EXIF 时间 ±5 分钟窗口搜 Immich，`imagehash.phash` 汉明距离 ≤2 提前确认，阈值内取最优；PhotoPrism 无此 API，`web/server.py` 对其仍是 TODO。
 - **多源相册**：`SOURCE=immich,photoprism`，`_resolve_sources()` 由 `main.py` 与 `server.py` 共用；每个 source 独立跑完整管线、错误互不影响；`asset_id` 同时容纳 Immich UUID 与 PhotoPrism UID，格式不同天然不冲突。`PhotoPrismClient` 的 `get_date_assets` / `download_thumbnail` / `download_original` / `close` 签名与 `ImmichClient` 对齐，两者可互换。
   PhotoPrism 与 Immich 差异：认证 `Authorization: Bearer` vs `x-api-key`；缩略图 key 为文件 SHA1 `hash`（token 取自搜索响应 `X-Preview-Token`）vs `asset_id`；`TakenAtLocal` 尾部 `Z` 只是格式占位，真实时区取 `TimeZone` 字段（IANA 名）。
 - **选择照片弹窗的取舍**：用户主动选图 = 已确认是食物，故跳过 SigLIP2；`POST /api/analyze-album-photo` 在调 Gemini **之前**再查一次 `get_record_by_asset_id`，已存在返回 409（弹窗打开期间 cron 可能已处理同一张）。分页用 `cursor=YYYY-MM-DD&days=7`，每天对每个源单独查询，局域网延迟可接受。
 - **Gemini 调用韧性**：`CalorieAnalyzer` `MAX_RETRIES=5`、`RETRY_BACKOFF=2`（2/4/8/16/32s 指数退避），`response_format=json_object` 强制结构化输出，解析失败返回零值而不阻塞管线（零值会被契约层映射为 skip）。
-- **Gemini 推理强度（2026-10-15 实测；可用 `GEMINI_REASONING_EFFORT` 调档）**：由 `src/calorie_analyzer.py::get_reasoning_effort()` **每次调用现取**（与 `FOOD_THRESHOLD` 同一套机制：`.env` 文件 > 环境变量 > 默认值，改完不用重启；cron 每次 run 都是新进程），并由 5 条 Gemini 路径显式传入（`analyze` / `reanalyze` / `analyze_text` / `agent_tools::_gemini_multi_image` 的单图与多图）。可选档位 `none` / `minimal` / `low` / `medium` / `high`（大小写不敏感），默认 `high`，非法值回退 `high` 并告警。回归：`scripts/test_reasoning_effort.py`（24 checks，含「每条调用路径都必须传参」的源码级检查）。
+- **Gemini 推理强度（2026-10-15 实测；可用 `GEMINI_REASONING_EFFORT` 调档）**：由 `src/calorie_analyzer.py::get_reasoning_effort()` **每次调用现取**（与 `FOOD_THRESHOLD` 同一套机制：`.env` 文件 > 环境变量 > 默认值，改完不用重启；cron 每次 run 都是新进程），并统一由 `CalorieAnalyzer._complete()` 传入；`analyze` / `reanalyze` / `analyze_text` 与 `agent_tools` 多图路径都必须走它（直接调 `_client.chat.completions.create` 会同时绕过推理强度与备用模型）。可选档位 `none` / `minimal` / `low` / `medium` / `high`（大小写不敏感），默认 `high`，非法值回退 `high` 并告警。回归：`scripts/test_reasoning_effort.py`（25 checks，含源码级检查）。
+- **Gemini 备用模型（2026-11-20 事故）**：`GEMINI_FALLBACK_MODEL` 配置后主模型 429/5xx 时自动切备用模型；`GEMINI_FALLBACK_API_KEY` / `GEMINI_FALLBACK_BASE_URL` 可选，默认复用主模型的 key/base_url。有备用模型时主模型只试 2 次（约 6s）就切走，备用模型仍按完整 `MAX_RETRIES` 重试；留空 = 不启用。切备用时超过 1.5MB 的图会先缩到 ≤2048px（4MB 原图在 gpt-6.2-sol 上会间歇 400「unsupported image」或声称没收到照片）。**图片 data URL 必须带 `data:` 前缀**：`_gemini_multi_image` 曾写成 `image/jpeg;base64,...`，Gemini 路由容忍、OpenAI 路由直接 400——这是备用模型「看不到图」的根因。事故原因：`GEMINI_MODEL=gemini-4-argon` 整组饱和一整天，主模型失败被 Luna 按契约写成 skip，照片进 `classified_non_food` 后 cron 永久忽略（`load_ignored()` 只认库里不再重试）。回归：`scripts/test_model_fallback.py`（48 checks，含默认复用 key/base_url、切模型时机、三条分析路径、大图压缩、data: 前缀、思考块剥离与「失败≠非食物」）。
   **探测结论（不要重复试验）**：网关只认 OpenAI 的 `reasoning_effort`；`extra_body` 里的 `reasoning.effort`、`reasoning.max_tokens`、`thinking_level`、`thinking_config.thinking_level`、`thinking_budget`、`thinking.budget_tokens`、`thinkingConfig.thinkingBudget`、`generationConfig.thinkingConfig` **全部被静默丢弃**。网关对未知字段（连乱填的 key）返回 200 不报错，`reasoning_effort` 传非法值也不 400（静默按高档跑），所以**只能靠 `usage.completion_tokens_details.reasoning_tokens` 做行为判别**——写错档位的代价是白烧一倍以上思考量且毫无报错，这正是代码要做白名单校验的原因。
   **档位实测**：`none`/`minimal`/`low` → 思考归零；`medium` ≈ 不传参数的网关默认；`high` ≈ 2.2 倍。真实餐照（四菜一饭盒饭，入库 1040 kcal）：默认档 17–28s / reasoning 780–810（confidence 多为 medium），`high` 30–36s / reasoning 1470–2240（出现过 confidence high）；三图同餐组 `high` 32s / reasoning 2781；纯文本 `high` 14.5s。**代价≈每次调用 +10s**，换的是入库数值的估算稳定性。
 - **Flask session 丢失（已踩过）**：`app.secret_key` 若每次重启随机生成，旧 cookie 全部失效、反复要求重新登录。必须固定 `INKCAL_SECRET`。
@@ -342,8 +344,8 @@ Inset 约定（2026-10-03 修复顶栏空白后拍板）：MainScaffold 的 Scaf
 - 同批照片可按内容分组；对**已有记录**判同餐时，时间/日期是硬约束。
 - 手动路径与 cron 路径共用 `AgentHarness` 与契约层；`SYSTEM_PROMPT` 不再假设照片经过 SigLIP2 过滤（手动照片未经预筛，非真实食物由 Luna 判断）。改动 prompt 时保持这一点。
 - 前一天记录只能为跨零点连续进食提供上下文；正常时段即使同款食物也必须是新餐，不能跨天 update 合并。
-- Gemini 全零、`not real food` 或 `unknown` 必须在契约层强制映射为 skip。
-- Gemini 输出可能夹 markdown；工具层已在 prompt 最末尾固定 JSON 格式锚点。不要删。
+- Gemini **成功返回**全零、`not real food` 或 `unknown` 时，契约层强制映射为 skip。但**模型调用失败 ≠ 非食物**（2026-11-21 午餐事故）：`analyze_with_gemini` 无可用估算时必须返回 `ok:false`，`AgentHarness` 丢弃「因失败才写」的 skip 决策让照片保持 pending，`main._legacy_analyze_single` 的 `analysis_failed` 分支**不得**再写 `classified_non_food`（那等于永久忽略，cron 不会重试）。只有 `not_food` 才进自动非食物缓存。
+- Gemini 输出可能夹 markdown；工具层已在 prompt 最末尾固定 JSON 格式锚点。不要删。**解析前必须剥思考块**：gpt-6.2-sol 即使 `response_format=json_object` 也会先吐 `<think>…</think>`，旧解析器直接失败→返回 `{}`→被契约当 skip→照片永久忽略。`calorie_analyzer.clean_model_json()` 负责剥 `<think>`/`<analysis>`/code fence/前后解释文字，`_parse_response` 还要容忍 JSON 之后的尾随文字（取第一个完整对象）。
 - Luna 偶尔会输出完整 JSON 后多余 `]}`；`parse_decisions_json()` 已容忍纯括号尾巴，但仍应拒绝真实尾随垃圾。
 
 ---

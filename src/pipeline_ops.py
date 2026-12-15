@@ -42,7 +42,9 @@ def analyze_asset(
     Error values: "already_processed", "download_failed", "not_food", "analysis_failed".
     """
     from src import db
-    from src.calorie_analyzer import CalorieAnalyzer, is_failed_result, is_non_food
+    from src.calorie_analyzer import (
+        CalorieAnalyzer, is_failed_result, is_non_food, model_used_for,
+    )
 
     # Race-condition guard
     if db.get_record_by_asset_id(asset_id):
@@ -89,7 +91,8 @@ def analyze_asset(
             photoprism_url = config.get("photoprism_url", "").rstrip("/")
             thumbnail_url = f"{photoprism_url}/api/v1/t/{asset_id}/tile_224"
 
-    record = _build_record(asset_id, source, photo_time, thumbnail_url, result)
+    record = _build_record(asset_id, source, photo_time, thumbnail_url, result,
+                           model_used=model_used_for(analyzer, asset_id))
     record = db.insert_record(record)  # read-back row carries the id
     db.remove_classified_non_food(asset_id)
 
@@ -124,7 +127,7 @@ def analyze_assets_via_agent(
                        legacy per-photo path.
     """
     from src import db
-    from src.calorie_analyzer import CalorieAnalyzer
+    from src.calorie_analyzer import CalorieAnalyzer, model_used_for
     from src.agent_harness import AgentHarness
 
     if not assets:
@@ -211,6 +214,7 @@ def analyze_assets_via_agent(
             logger.error("agent path: add references unknown asset %s",
                          aid[:8])
             return
+        model = model_used_for(analyzer, aid)
         record = _build_record(
             asset_id=item["asset_id"],
             source=item.get("source", "manual"),
@@ -219,6 +223,7 @@ def analyze_assets_via_agent(
             result=dec.result,
             merged_into=merged_into,
             zero=zero,
+            model_used=f"agent+{model}" if model else None,
         )
         db.insert_record(record)
         db.remove_classified_non_food(aid)
@@ -271,6 +276,7 @@ def analyze_assets_via_agent(
                 if dec.target_asset_id else None
             ok = False
             if root:
+                model = model_used_for(analyzer, dec.target_asset_id)
                 ok = db.update_record(root, {
                     "meal": dec.result.get("meal"),
                     "meal_detail": dec.result.get("meal_detail", ""),
@@ -279,7 +285,7 @@ def analyze_assets_via_agent(
                     "carbs_g": dec.result.get("carbs_g"),
                     "fat_g": dec.result.get("fat_g"),
                     "confidence": dec.result.get("confidence", "low"),
-                    "model_used": f"agent+{analyzer.model}",
+                    "model_used": f"agent+{model}" if model else None,
                 })
             if ok:
                 # 状态延续：update 覆盖的新照片落 0 值从行，主行更新最新估算
@@ -332,11 +338,13 @@ def analyze_assets_via_agent(
 
 def _build_record(asset_id: str, source: str, photo_time: str,
                   thumbnail_url: str, result: dict,
-                  merged_into: str | None = None, zero: bool = False) -> dict:
+                  merged_into: str | None = None, zero: bool = False,
+                  model_used: str | None = None) -> dict:
     """Assemble a records-row dict from a Luna decision result.
 
     merged_into: 同餐组从行指向主记录的 asset_id。zero=True（状态延续形态）
     数值清零——该餐总值只在主行；zero=False（独立条目形态）保留自己的数值。
+    model_used: 本次估算实际命中的模型名（主模型或 fallback）。
     """
     return {
         "asset_id": asset_id,
@@ -352,6 +360,7 @@ def _build_record(asset_id: str, source: str, photo_time: str,
         "fat_g": 0 if zero else result.get("fat_g", 0),
         "confidence": result.get("confidence", "low"),
         "analyzed_at": datetime.now(HKT).isoformat(),
+        "model_used": model_used,
         "merged_into": merged_into,
     }
 
@@ -367,7 +376,9 @@ def reanalyze_record(asset_id: str, notes: str, config: dict) -> dict | None:
     Returns the updated primary record dict, or None if unavailable.
     """
     from src import db
-    from src.calorie_analyzer import CalorieAnalyzer, is_failed_result, is_non_food
+    from src.calorie_analyzer import (
+        CalorieAnalyzer, is_failed_result, is_non_food, model_used_for,
+    )
 
     found = db.get_record_by_asset_id(asset_id)
     if not found:
@@ -394,7 +405,9 @@ def reanalyze_record(asset_id: str, notes: str, config: dict) -> dict | None:
                            row["asset_id"][:8])
             continue
         images.append(img)
-    if not images:
+    # 纯文本补录（manual-）没有照片：改用文本分析重新估算。
+    text_only = not images and primary.get("source_type") == "manual"
+    if not images and not text_only:
         logger.error("Image unavailable for %s", root_id[:8])
         return None
 
@@ -414,7 +427,19 @@ def reanalyze_record(asset_id: str, notes: str, config: dict) -> dict | None:
         "confidence": primary.get("confidence", "low"),
     }
 
-    result = analyzer.reanalyze(images, current_result, notes)
+    if text_only:
+        title = (primary.get("meal") or "").strip()
+        detail = (primary.get("meal_detail") or "").strip()
+        if title and detail and not detail.startswith(title):
+            description = f"{title}：{detail}"
+        else:
+            description = detail or title
+        if notes and notes.strip():
+            description = f"{description}\n补充说明：{notes.strip()}"
+        result = analyzer.analyze_text(description)
+    else:
+        result = analyzer.reanalyze(images, current_result, notes)
+    model_used = model_used_for(analyzer)
     analyzer.close()
 
     # 失败即中止：一次 API 抖动 / JSON 截断不能让已有记录掉进 0 kcal。
@@ -443,7 +468,7 @@ def reanalyze_record(asset_id: str, notes: str, config: dict) -> dict | None:
     })
 
     # Update the primary with the joint (whole-group) result
-    db.update_record(root_id, {
+    updates = {
         "meal": result.get("meal", primary["meal"]),
         "meal_detail": result.get("meal_detail", primary.get("meal_detail", "")),
         "calories": result.get("calories", primary["calories"]),
@@ -451,7 +476,11 @@ def reanalyze_record(asset_id: str, notes: str, config: dict) -> dict | None:
         "carbs_g": result.get("carbs_g", primary["carbs_g"]),
         "fat_g": result.get("fat_g", primary["fat_g"]),
         "confidence": result.get("confidence", primary["confidence"]),
-    })
+        "model_used": model_used,
+    }
+    if result.get("emoji"):
+        updates["emoji"] = result["emoji"]
+    db.update_record(root_id, updates)
 
     # The joint result now covers the whole meal: zero any merged rows that
     # still carry their own values (形态 B), otherwise the group sum would

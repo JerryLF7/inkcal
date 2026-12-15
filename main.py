@@ -119,11 +119,13 @@ def load_ignored() -> set[str]:
 
 def append_log(date_str: str, asset_id: str, photo_time: str,
                thumbnail_url: str, result: dict, source_type: str = "immich",
-               merged_into: str | None = None):
+               merged_into: str | None = None,
+               model_used: str | None = None):
     from src.pipeline_ops import _build_record
     return db.insert_record(_build_record(asset_id, source_type, photo_time,
                                           thumbnail_url, result,
-                                          merged_into=merged_into))
+                                          merged_into=merged_into,
+                                          model_used=model_used))
 
 
 def load_records(date_str: str) -> list[dict]:
@@ -285,12 +287,19 @@ def _legacy_analyze_single(item: dict, analyzer, run_id: str = ""):
     rec, err = analyze_asset(aid, item["source"], {}, item["photo_time"],
                              item["thumbnail_url"], item["original"],
                              analyzer=analyzer)
-    if err in ("not_food", "analysis_failed"):
+    if err == "not_food":
         # Automatic (not user-initiated) non-food decision: the photo stays
         # visible in the album picker for manual correction.
         logger.info("  ❌ Gemini 判定非真实食物，加入自动非食物缓存")
         db.add_classified_non_food(aid, decided_by="gemini")
         db.add_event(run_id, "gemini_rejected", aid, None)
+        return
+    if err == "analysis_failed":
+        # 模型调用失败 ≠ 非食物。绝不能写 classified_non_food：cron 的
+        # load_ignored() 把它当永久忽略，一次上游 429 就会让这顿饭永远
+        # 不再被处理（2026-11-20/21 事故）。保持 pending，下一轮自动重试。
+        logger.error("  ⚠️ 分析失败（模型/上游），%s 保持待处理，下一轮重试", aid[:8])
+        db.add_event(run_id, "analysis_failed", aid, None)
         return
     if err:  # already_processed / download_failed: nothing to record
         logger.warning("  ⚠️ legacy 路径跳过 %s: %s", aid[:8], err)
@@ -318,6 +327,7 @@ def _run_agent_batch(date_str: str, batch: list[dict], analyzer, *,
     per-photo path when the harness fails (gray-release guarantee).
     """
     from src.agent_harness import AgentHarness
+    from src.calorie_analyzer import model_used_for
 
     luna_model = os.getenv("LUNA_MODEL", "gpt-5.6-luna")
     cfg = config or load_config()
@@ -417,6 +427,7 @@ def _run_agent_batch(date_str: str, batch: list[dict], analyzer, *,
                 if dec.target_asset_id else None
             ok = False
             if root:
+                model = model_used_for(analyzer, dec.target_asset_id)
                 ok = db.update_record(root, {
                     "meal": dec.result.get("meal"),
                     "meal_detail": dec.result.get("meal_detail", ""),
@@ -425,7 +436,7 @@ def _run_agent_batch(date_str: str, batch: list[dict], analyzer, *,
                     "carbs_g": dec.result.get("carbs_g"),
                     "fat_g": dec.result.get("fat_g"),
                     "confidence": dec.result.get("confidence", "low"),
-                    "model_used": f"agent+{analyzer.model}",
+                    "model_used": f"agent+{model}" if model else None,
                 })
             if ok:
                 # 幂等修复：update 覆盖的新照片必须落 0 值从行，否则下一轮
@@ -433,7 +444,8 @@ def _run_agent_batch(date_str: str, batch: list[dict], analyzer, *,
                 # （2026-08-29 生产事故：同一照片 6 小时被 update 35 次）。
                 for aid in dec.asset_ids:
                     _agent_add(dec, aid, batch, run_id,
-                               merged_into=root, zero=True)
+                               merged_into=root, zero=True,
+                               model_used=model_used_for(analyzer, aid))
                 logger.info("  🔄 update → [%s...] %s ~%skcal",
                             root[:8], dec.result.get("meal"),
                             dec.result.get("calories"))
@@ -441,7 +453,8 @@ def _run_agent_batch(date_str: str, batch: list[dict], analyzer, *,
                 logger.warning("  ⚠️ update 目标不存在: %s（降级为 add）",
                                dec.target_asset_id)
                 for aid in dec.asset_ids:
-                    _agent_add(dec, aid, batch, run_id)
+                    _agent_add(dec, aid, batch, run_id,
+                               model_used=model_used_for(analyzer, aid))
             continue
 
         # action == "add"，无 group_with
@@ -453,12 +466,16 @@ def _run_agent_batch(date_str: str, batch: list[dict], analyzer, *,
                 key=lambda a: next(
                     (it["photo_time"] for it in batch if it["aid"] == a), ""),
             )
-            _agent_add(dec, ordered[0], batch, run_id)
+            _agent_add(dec, ordered[0], batch, run_id,
+                       model_used=model_used_for(analyzer, ordered[0]))
             for aid in ordered[1:]:
                 _agent_add(dec, aid, batch, run_id,
-                           merged_into=ordered[0], zero=True)
+                           merged_into=ordered[0], zero=True,
+                           model_used=model_used_for(analyzer, aid))
         else:
-            _agent_add(dec, dec.asset_ids[0], batch, run_id)
+            aid = dec.asset_ids[0]
+            _agent_add(dec, aid, batch, run_id,
+                       model_used=model_used_for(analyzer, aid))
 
     # 第二遍：形态 B 的 group_with add（目标此时应已落库）
     for dec in deferred:
@@ -469,7 +486,8 @@ def _run_agent_batch(date_str: str, batch: list[dict], analyzer, *,
             logger.error("  ❌ group_with 目标不存在: %s（降级为独立记录）",
                          dec.group_with[:8])
         for aid in dec.asset_ids:
-            _agent_add(dec, aid, batch, run_id, merged_into=root)
+            _agent_add(dec, aid, batch, run_id, merged_into=root,
+                       model_used=model_used_for(analyzer, aid))
 
     # Safety net: every photo must be settled exactly once
     missing = [it["aid"] for it in batch if it["aid"] not in covered]
@@ -482,11 +500,13 @@ def _run_agent_batch(date_str: str, batch: list[dict], analyzer, *,
 
 
 def _agent_add(dec, aid: str, batch: list[dict], run_id: str, *,
-               merged_into: str | None = None, zero: bool = False):
+               merged_into: str | None = None, zero: bool = False,
+               model_used: str | None = None):
     """Apply one 'add' decision: insert a record for a single new photo.
 
     merged_into: 非 None 时插为同餐组的从行。zero=True（状态延续形态）
     数值清零——总值只在主行；zero=False（独立条目形态）保留自己的数值。
+    model_used: 本次估算实际命中的模型名（主模型或 fallback）。
     """
     item = next((it for it in batch if it["aid"] == aid), None)
     if item is None:
@@ -500,7 +520,8 @@ def _agent_add(dec, aid: str, batch: list[dict], run_id: str, *,
         result.update({"calories": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0})
     rec = append_log(_date_of(item["photo_time"]), aid, item["photo_time"],
                      item["thumbnail_url"], result,
-                     source_type=item["source"], merged_into=merged_into)
+                     source_type=item["source"], merged_into=merged_into,
+                     model_used=f"agent+{model_used}" if model_used else None)
     tag = f"└ merged into {merged_into[:8]}" if merged_into else ""
     logger.info("  ✅ add [%s...] %s ~%skcal %s", aid[:8],
                 rec.get("meal"), rec.get("calories"), tag)
@@ -971,6 +992,13 @@ def cmd_analyze(args):
 
     from src.pipeline_ops import analyze_asset, _download_original, _resolve_photo_time
 
+    if source == "immich":
+        base = (config.get("immich_url") or "").rstrip("/")
+        thumbnail_url = f"{base}/api/assets/{args.id}/thumbnail?size=preview" if base else ""
+    else:
+        base = (config.get("photoprism_url") or "").rstrip("/")
+        thumbnail_url = f"{base}/api/v1/t/{args.id}/tile_224" if base else ""
+
     run_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-" + os.urandom(3).hex()
     image_bytes = None
     record = None
@@ -990,7 +1018,7 @@ def cmd_analyze(args):
                 "source": source,
                 "photo_time": photo_time,
                 "image_bytes": image_bytes,
-                "thumbnail_url": "",
+                "thumbnail_url": thumbnail_url,
             }],
             config,
             run_id=run_id,
@@ -1008,7 +1036,8 @@ def cmd_analyze(args):
 
     if record is None:
         record, error = analyze_asset(args.id, source, config,
-                                      image_bytes=image_bytes)
+                                      image_bytes=image_bytes,
+                                      thumbnail_url=thumbnail_url)
 
     if error == "already_processed":
         fail("invalid_args", f"照片 {args.id[:8]} 已经分析过了")

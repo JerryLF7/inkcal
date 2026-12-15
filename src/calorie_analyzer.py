@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -74,6 +75,132 @@ def get_reasoning_effort() -> str:
         return DEFAULT_REASONING_EFFORT
     return value
 
+# ── 备用模型（主模型 429/5xx 时兜底）────────────────────────────────
+# 2026-11-20 事故：GEMINI_MODEL=gemini-4-argon 整天 429
+#（"Current group upstream load is saturated"），cron 与手动选图全部失败；
+# 失败结果又被 Luna 按契约写成 skip → 照片进 classified_non_food 永久忽略。
+# 备用模型只用主模型的 key/base_url，除非显式覆盖。
+_FALLBACK_MODEL_ENV = "GEMINI_FALLBACK_MODEL"
+_FALLBACK_API_KEY_ENV = "GEMINI_FALLBACK_API_KEY"
+_FALLBACK_BASE_URL_ENV = "GEMINI_FALLBACK_BASE_URL"
+
+# 备用模型收到大图可能直接 400（"unsupported image"）或声称没看到照片
+#（2026-11-20 实测 4MB 原图在 gpt-6.2-sol 上时好时坏，1600px 缩图稳定）。
+# 只在切 fallback 时压缩，主模型仍看原图。
+FALLBACK_IMAGE_MAX_BYTES = 1_500_000
+FALLBACK_IMAGE_MAX_EDGE = 2048
+FALLBACK_IMAGE_QUALITY = 85
+
+
+def _shrink_image_data_url(url: str) -> str:
+    """把过大的 data URL 压成 JPEG；任何异常都原样返回。"""
+    if not isinstance(url, str) or not url.startswith("data:image/"):
+        return url
+    if ";base64," not in url:
+        return url
+    try:
+        raw = base64.b64decode(url.split(",", 1)[1])
+        if len(raw) <= FALLBACK_IMAGE_MAX_BYTES:
+            return url
+        import io
+
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(raw))
+        image.thumbnail((FALLBACK_IMAGE_MAX_EDGE, FALLBACK_IMAGE_MAX_EDGE))
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=FALLBACK_IMAGE_QUALITY)
+        shrunk = buf.getvalue()
+        if len(shrunk) >= len(raw):
+            return url
+        return "data:image/jpeg;base64," + base64.b64encode(shrunk).decode("ascii")
+    except Exception as e:
+        logger.warning("备用模型图片压缩失败，按原图发送: %s", e)
+        return url
+
+
+def _shrink_messages(messages: list[dict]) -> list[dict]:
+    """返回一份把大图压小的 messages 副本（只动 image_url）。"""
+    out: list[dict] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            out.append(message)
+            continue
+        new_content = []
+        for item in content:
+            if (isinstance(item, dict) and item.get("type") == "image_url"
+                    and isinstance(item.get("image_url"), dict)):
+                image_url = dict(item["image_url"])
+                image_url["url"] = _shrink_image_data_url(image_url.get("url", ""))
+                item = {**item, "image_url": image_url}
+            new_content.append(item)
+        out.append({**message, "content": new_content})
+    return out
+
+
+def _env_value(key: str) -> str | None:
+    """`.env` 优先，其次进程环境变量（与 FOOD_THRESHOLD 同一套热更新语义）。"""
+    raw = raw_env(key)
+    if raw is None:
+        raw = os.getenv(key)
+    return raw
+
+
+def get_fallback_model() -> str:
+    """备用模型名；空/未设置 = 不启用 fallback。"""
+    return (_env_value(_FALLBACK_MODEL_ENV) or "").strip()
+
+
+# ── 模型输出的思考块 ─────────────────────────────────────────────────
+# 2026-11-21：gpt-6.2-sol 即使带 response_format=json_object，仍会先吐
+# `<think>**Estimating meal calories**</think>` 再给 JSON。旧解析器直接
+# json.loads → 失败 → 返回 {} → Luna 按契约写 skip → 午餐照片进
+# classified_non_food 永久忽略（cron 不再重试）。思考块不是分析结果，
+# 解析前必须剥掉；同时容忍 JSON 前后的解释性文字与 code fence 混排。
+_THINK_BLOCK_RE = re.compile(
+    r"<(think|analysis|reasoning)\b[^>]*>.*?</\1\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_code_fences(text: str) -> str:
+    if text.startswith("```json"):
+        text = text[7:]
+    elif text.startswith("```"):
+        text = text[3:]
+    if text.endswith("```"):
+        text = text[:-3]
+    return text.strip()
+
+
+def _strip_reasoning_preamble(text: str) -> str:
+    """剥掉 <think>…</think> 等思考块，并前进到第一个 `{`。"""
+    if not text:
+        return text
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    if not cleaned.startswith("{"):
+        start = cleaned.find("{")
+        if start > 0:
+            cleaned = cleaned[start:]
+    return cleaned
+
+
+def clean_model_json(text: str) -> str:
+    """把模型原始输出清成「从 JSON 开始」的文本（幂等，多跑一轮兜住
+    思考块与 code fence 的任意嵌套顺序）。"""
+    text = (text or "").strip()
+    for _ in range(2):
+        before = text
+        text = _strip_code_fences(text)
+        text = _strip_reasoning_preamble(text)
+        if text == before:
+            break
+    return text
+
+
 # Prompts live in src/prompts/*.md — see src/prompts/loader.py.
 
 # 失败与「不是食物」是两件不同的事，别混用：
@@ -99,47 +226,125 @@ def is_failed_result(result: dict | None) -> bool:
 
 
 class CalorieAnalyzer:
-    def __init__(self, api_key: str, base_url: str | None = None, model: str = "gemini-3-flash-preview"):
+    def __init__(self, api_key: str, base_url: str | None = None,
+                 model: str = "gemini-3-flash-preview",
+                 fallback_model: str | None = None,
+                 fallback_api_key: str | None = None,
+                 fallback_base_url: str | None = None):
         client_kwargs = {"api_key": api_key, "timeout": REQUEST_TIMEOUT}
         if base_url:
             client_kwargs["base_url"] = base_url
         self.model = model
+        # 最近一次成功调用实际命中的模型名（主模型或备用模型）。
+        # 供入库写入 records.model_used——默认配置名不算数，要看真正成功的那次。
+        self.last_model_used: str | None = None
+        # analyze_with_gemini 按 asset_id 记住各自那次调用实际命中的模型，
+        # 供 agent 批量决策落库时逐条取用（一个 batch 可能多次调用）。
+        self.model_by_asset: dict[str, str] = {}
         self._client = OpenAI(max_retries=0, **client_kwargs)
+
+        resolved = fallback_model if fallback_model is not None else get_fallback_model()
+        self.fallback_model = (resolved or "").strip()
+        self._fallback_client = None
+        if self.fallback_model and self.fallback_model != model:
+            fb_key = fallback_api_key or _env_value(_FALLBACK_API_KEY_ENV) or api_key
+            fb_base = fallback_base_url or _env_value(_FALLBACK_BASE_URL_ENV) or base_url
+            fb_kwargs = {"api_key": fb_key, "timeout": REQUEST_TIMEOUT}
+            if fb_base:
+                fb_kwargs["base_url"] = fb_base
+            self._fallback_client = OpenAI(max_retries=0, **fb_kwargs)
+
+    def _complete(self, messages: list[dict], label: str = "Gemini", **kwargs):
+        """一次 chat completion，主模型失败时切备用模型。
+
+        有 fallback 时主模型只试 2 次（约 6s）就切走——上游整组饱和时把
+        MAX_RETRIES 的 62s 全烧在一个已经挂掉的模型上没有任何意义；备用模型
+        仍按 MAX_RETRIES 重试。无 fallback 时保持原来的重试次数与行为。
+        """
+        candidates = [(self._client, self.model, "主模型")]
+        if self._fallback_client is not None:
+            candidates.append((self._fallback_client, self.fallback_model, "fallback"))
+
+        self.last_model_used = None
+        last_error: Exception | None = None
+        for idx, (client, model, name) in enumerate(candidates):
+            attempts = MAX_RETRIES + 1
+            if idx == 0 and len(candidates) > 1:
+                attempts = min(attempts, 2)
+            payload_messages = _shrink_messages(messages) if idx > 0 else messages
+            for attempt in range(attempts):
+                try:
+                    r = client.chat.completions.create(
+                        model=model,
+                        messages=payload_messages,
+                        temperature=0.2,
+                        response_format={"type": "json_object"},
+                        reasoning_effort=get_reasoning_effort(),
+                        **kwargs,
+                    )
+                    # 以响应体回报的模型名为准（兼容网关改写模型名），
+                    # 响应里没有则退回本次实际调用的候选模型名。
+                    resp_model = getattr(r, "model", None)
+                    if isinstance(resp_model, dict):
+                        resp_model = resp_model.get("model")
+                    self.last_model_used = (
+                        resp_model.strip()
+                        if isinstance(resp_model, str) and resp_model.strip()
+                        else model
+                    )
+                    return r
+                except Exception as e:
+                    last_error = e
+                    if self._should_retry(e, attempt) and attempt + 1 < attempts:
+                        delay = RETRY_BACKOFF ** (attempt + 1)
+                        logger.warning("%s（%s，attempt %d/%d），%ds 后重试: %s",
+                                       label, name, attempt + 1, attempts, delay,
+                                       str(e)[:120])
+                        time.sleep(delay)
+                        continue
+                    if idx + 1 < len(candidates):
+                        logger.warning("%s（%s）失败，切换备用模型 %s: %s",
+                                       label, name, self.fallback_model,
+                                       str(e)[:120])
+                    break
+        logger.error("%s failed: %s", label, last_error)
+        return None
+
+    def remember_model_for_assets(self, asset_ids: list[str]) -> None:
+        """把最近一次成功调用命中的模型绑定到本次分析的 asset_id 上。"""
+        if not self.last_model_used:
+            return
+        for aid in asset_ids:
+            self.model_by_asset[aid] = self.last_model_used
+
+    def model_used_for(self, asset_id: str | None = None) -> str | None:
+        """取某张照片实际命中的模型；没有按 asset 记录时退回最近一次调用。"""
+        if asset_id:
+            model = self.model_by_asset.get(asset_id)
+            if model:
+                return model
+        return self.last_model_used
 
     def analyze(self, image_bytes: bytes) -> dict[str, Any]:
         """
         Send food photo to LLM and get calorie analysis.
-        Retries on 429/503 with exponential backoff.
+        Retries on 429/503 with exponential backoff, then falls back.
         """
         b64 = base64.b64encode(image_bytes).decode("utf-8")
         data_url = f"data:image/jpeg;base64,{b64}"
 
-        for attempt in range(MAX_RETRIES + 1):
-            try:
-                r = self._client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "user", "content": [
-                            {"type": "text", "text": get_analyze_prompt()},
-                            {"type": "image_url", "image_url": {"url": data_url}},
-                        ]},
-                    ],
-                    temperature=0.2,
-                    response_format={"type": "json_object"},
-                    reasoning_effort=get_reasoning_effort(),
-                )
-                return self._parse_response(r)
-
-            except Exception as e:
-                if self._should_retry(e, attempt):
-                    delay = RETRY_BACKOFF ** (attempt + 1)
-                    logger.warning("API 错误 (attempt %d/%d)，%ds 后重试: %s", attempt + 1, MAX_RETRIES, delay, str(e)[:120])
-                    time.sleep(delay)
-                    continue
-                logger.error("Calorie analysis failed: %s", e)
-                return self._empty_result()
-
-        return self._empty_result()
+        r = self._complete(
+            messages=[
+                {"role": "user", "content": [
+                    {"type": "text", "text": get_analyze_prompt()},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ]},
+            ],
+            label="Calorie analysis",
+        )
+        if r is None:
+            return self._empty_result()
+        return self._parse_response(r)
 
     def _should_retry(self, e: Exception, attempt: int) -> bool:
         if attempt >= MAX_RETRIES:
@@ -171,27 +376,27 @@ class CalorieAnalyzer:
             logger.warning("API returned empty content, raw response: %s", repr(r)[:500])
             text = "{}"
 
-        # Strip markdown code fences if present
-        if text.startswith("```json"):
-            text = text[7:]
-        if text.startswith("```"):
-            text = text[3:]
-        if text.endswith("```"):
-            text = text[:-3]
-        text = text.strip()
+        # 剥思考块 / code fence / 前置解释文字（见 clean_model_json）
+        text = clean_model_json(text)
 
         try:
             result = json.loads(text)
         except json.JSONDecodeError as e:
+            result = None
+            # 末尾有解释文字时，取第一个完整 JSON 对象
+            try:
+                result, _end = json.JSONDecoder().raw_decode(text)
+                logger.warning("Parsed JSON ignoring trailing text")
+            except json.JSONDecodeError:
+                result = None
             # Try to fix common truncation: missing closing brace
-            if not text.endswith("}"):
+            if result is None and not text.endswith("}"):
                 try:
                     result = json.loads(text + "}")
                     logger.warning("Fixed truncated JSON by appending '}'")
                 except json.JSONDecodeError:
-                    logger.error("JSON parse failed: %s | text: %s", e, text[:200])
-                    result = self._empty_result()
-            elif text.count("{") != text.count("}"):
+                    result = None
+            if result is None and text.count("{") != text.count("}"):
                 # Extra closing brace(s); trim from the end until balanced
                 trimmed = text.rstrip("}")
                 while trimmed and trimmed.count("{") < trimmed.count("}"):
@@ -200,9 +405,8 @@ class CalorieAnalyzer:
                     result = json.loads(trimmed)
                     logger.warning("Fixed unbalanced JSON by trimming extra '}'")
                 except json.JSONDecodeError:
-                    logger.error("JSON parse failed: %s | text: %s", e, text[:200])
-                    result = self._empty_result()
-            else:
+                    result = None
+            if result is None:
                 logger.error("JSON parse failed: %s | text: %s", e, text[:200])
                 result = self._empty_result()
 
@@ -237,63 +441,31 @@ class CalorieAnalyzer:
             notes=notes,
         )
 
-        for attempt in range(MAX_RETRIES + 1):
-            try:
-                r = self._client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "user", "content":
-                            [{"type": "text", "text": prompt}] + image_contents},
-                    ],
-                    temperature=0.2,
-                    response_format={"type": "json_object"},
-                    reasoning_effort=get_reasoning_effort(),
-                )
-                return self._parse_response(r)
-
-            except Exception as e:
-                if self._should_retry(e, attempt):
-                    delay = RETRY_BACKOFF ** (attempt + 1)
-                    logger.warning("Reanalysis API error (attempt %d/%d), retrying in %ds: %s",
-                                 attempt + 1, MAX_RETRIES, delay, str(e)[:120])
-                    time.sleep(delay)
-                    continue
-                logger.error("Reanalysis failed: %s", e)
-                return self._empty_result()
-
-        return self._empty_result()
+        r = self._complete(
+            messages=[
+                {"role": "user", "content":
+                    [{"type": "text", "text": prompt}] + image_contents},
+            ],
+            label="Reanalysis",
+        )
+        if r is None:
+            return self._empty_result()
+        return self._parse_response(r)
 
     def analyze_text(self, description: str, user_calories: float | None = None) -> dict[str, Any]:
         """Estimate calories and macronutrients from a text description of food."""
         prompt = get_analyze_text_prompt().format(description=description)
 
-        for attempt in range(MAX_RETRIES + 1):
-            try:
-                r = self._client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.2,
-                    response_format={"type": "json_object"},
-                    reasoning_effort=get_reasoning_effort(),
-                )
-                res = self._parse_response(r)
-                if user_calories is not None and user_calories > 0:
-                    res["calories"] = float(user_calories)
-                return res
-
-            except Exception as e:
-                if self._should_retry(e, attempt):
-                    delay = RETRY_BACKOFF ** (attempt + 1)
-                    logger.warning("Text calorie analysis API error (attempt %d/%d), %ds 后重试: %s",
-                                   attempt + 1, MAX_RETRIES, delay, str(e)[:120])
-                    time.sleep(delay)
-                    continue
-                logger.error("Text calorie analysis failed: %s", e)
-                return self._empty_result()
-
-        return self._empty_result()
+        r = self._complete(
+            messages=[{"role": "user", "content": prompt}],
+            label="Text calorie analysis",
+        )
+        if r is None:
+            return self._empty_result()
+        res = self._parse_response(r)
+        if user_calories is not None and user_calories > 0:
+            res["calories"] = float(user_calories)
+        return res
 
     def _empty_result(self) -> dict[str, Any]:
         """分析失败的哨兵值：**空字典**，不是一整套假数值。
@@ -307,3 +479,18 @@ class CalorieAnalyzer:
 
     def close(self):
         pass
+
+
+def model_used_for(analyzer, asset_id: str | None = None) -> str | None:
+    """安全读取 analyzer 实际命中的模型（兼容测试桩 FakeAnalyzer/MagicMock）。"""
+    fn = getattr(analyzer, "model_used_for", None)
+    if callable(fn):
+        try:
+            model = fn(asset_id)
+        except Exception:
+            model = None
+    else:
+        model = getattr(analyzer, "last_model_used", None)
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return None
