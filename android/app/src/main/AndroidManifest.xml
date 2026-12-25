@@ -10,11 +10,11 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:windowSoftInputMode="adjustResize"
         android:theme="@style/Theme.Inkcal">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -22,6 +22,11 @@
         </activity>
         <activity
             android:name=".MealDetailActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Inkcal"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".PhotoPickerActivity"
             android:exported="false"
             android:theme="@style/Theme.Inkcal"
             android:windowSoftInputMode="adjustResize" />

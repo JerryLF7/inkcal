@@ -100,8 +100,8 @@ fun SettingsScreen(
   Column(
     modifier =
       Modifier.fillMaxSize()
-        .verticalScroll(rememberScrollState())
         .imePadding()
+        .verticalScroll(rememberScrollState())
         .padding(24.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {

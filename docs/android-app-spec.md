@@ -4,6 +4,8 @@
 > 事实来源：`web/server.py`、`src/db.py`、`web/ui/src/**`（截至 2026-09-30）。文档与代码冲突时以代码为准，并回来改本文。
 > 项目规则见根目录 `AGENTS.md`，尤其 §1「绝对边界」，实现客户端时同样适用。
 >
+> **实现进度（0.34，2026-12-25）**：**修 0.33 真机实测的 3 个交互问题并发布 `v0.34`**。① **IME `adjustResize` 修复**：将 `AndroidManifest.xml` 里错写在 `<application>` 上（被系统静默忽略）的 `android:windowSoftInputMode="adjustResize"` 移至 `<activity android:name=".MainActivity">`，彻底解决 Calo 弹键盘时顶栏被顶进状态栏且输入框与键盘之间留出整块黑洞的问题；同步调整 `SettingsScreen` 的 `.imePadding()` 顺序，并在 Calo 弹键盘时若停在底部附近自动滚出最新消息。② **详情页点击全屏看图**：4:3 预览图不再直接双指缩放，改为单击打开纯黑底全屏看图器（支持双指缩放 1x–5x、边界钳制拖拽、双击 1x↔2.5x、多图左右翻页并与详情页同步，未放大单击或返回关闭），关闭时详情页仍零返回拦截。③ **选择照片页拆为独立 `PhotoPickerActivity` 并配模态滑入/滑出动画**：按 M3 全屏模态语义（`✕` 关闭）配 `res/anim/modal_{enter,exit,stay}.xml` 自下而上滑入 / 向下滑出动画（API 34+ 用 `overrideActivityTransition`，API 26–33 用 `ActivityOptions` + `overridePendingTransition`），取代旧版关闭零动画的 Compose `Dialog`；提交/上传/改期统一跑在 `AppContainer.appScope` 并经 `dataSignal.bump()` 刷新首页。
+>
 > **实现进度（0.33，2026-12-25）**：**集中修复 26 项交互与布局问题并发布 `v0.33`（待真机验收）**。① 登录与壳层：登录 401/429 留在登录表单并内联报错（`LoginResult` + `loginError`）；锁定深色主题与暗色系统栏；统一语义色与圆角令牌（`theme/Color.kt` / `InkcalShapes`）；`MainScaffold` 改用 `AnimatedContent`（M3 fade through）+ `rememberSaveableStateHolder` 保留 Tab 状态、支持重点击回顶、补全 Filled/Outlined 双态图标（Calo 内联聊天气泡矢量），IME 弹出时隐藏底栏并 `consumeWindowInsets` 防双垫；`SetupScreen` 补 `ImeAction` 与密码显隐；新增 `AppContainer.serverChangeSignal` 在切服务器时重置全部页面内存状态。② 记录/周/月/餐卡：统一 16dp 水平边距；`DateSeparator` 改两行紧凑排版防折行；`ArrowHeader` 严格居中；周视图改 `PullToRefreshBox` + `LazyColumn` 吸顶，柱图补图例/参考线/选中高亮/固定高度信息栏防跳动并去重空态；月视图补加载条与重试、未来日期置灰禁点、今天改底色+圆点防双圈；`jumpTo` 显示跳转进度、`today` 随前台刷新；长按菜单改触觉反馈 + `ModalBottomSheet` 并补顶部非阻塞进度条与防吞点击；餐卡低置信度高亮、`×N` 内嵌缩略图。③ 详情页：固定 `TopAppBar`、大图 `clipToBounds` + 缩放边界 + 双击缩放、单图间距与缩略图联动居中、并排操作按钮与危险色删除态、去重 loading、低置信度高亮；**按用户确认不显示 `decision.reasoning`**。④ Calo：多张删除确认卡按 `(messageId, assetId)` 独立状态并精确传参、删除成功 Snackbar 提示；历史会话抽屉改 `LazyColumn` 可滚动并打开刷新；草稿托管进 VM；思考气泡动画、居中加载、`EmptyState` 可滚动、气泡限宽 85% + 可长按复制、Markdown 保留有序列表编号（共 18 类 110 例单测）、引用竖线撑满、代码块横滑、步骤整行可点、统计卡 P/C/F 统一配色。⑤ 选择照片与设置页：**按用户确认直接删除副标题「灰掉的是已判定为非食物的照片」**；重开自动刷新、分析中禁关与进度文案、局部立即标记 `processed`、底栏加 `navigationBarsPadding` 与「清除」按钮、`SnackbarHost` 归位、日期 `stickyHeader` 与 `toggleable` 无障碍语义；设置页字段独立 `isError`/`supportingText`、`.imePadding()` 与复用全局 `SnackbarHost`、出生日期整行可点、性别按钮去多余对钩、退出登录二次确认、加载条移顶并补失败重试。
 >
 > **实现进度（0.32，2026-12-05）**：**换用正式应用图标（可颂墨拓，纸底 `#F4EFE6` / 墨色 `#3A2A1F`）**，无行为变更。Android 侧为自适应图标：带拓印纹理的透明前景 `ic_launcher_foreground` + 安卓 13 主题图标用的填实剪影 `ic_launcher_monochrome` + `values/ic_launcher_background` 纸底纯色，可颂外接圆按安卓标准圆（108dp 画布 / 72dp 可见区 / 52dp 直径）居中；模板遗留的 `drawable/ic_launcher_{foreground,background}.xml` 已删除（别再引回，会覆盖成绿色机器人）。网页端新增 `web/ui/public/` 的 favicon / apple-touch-icon / 192·512 图标 / `site.webmanifest`，由 Vite 构建复制进 `web/static/`。详见 §2。
@@ -223,7 +225,7 @@ deficit(kcal, ...) = tdee - kcal      // 正=有缺口，负=超标
 - 默认落在哪页未拍板，先默认「记录」，做成常量。
 - 大屏（600dp 以上）可选 NavigationRail + Calo 常驻侧栏（对应网页 PC 三栏），非首期。
 - 全局提示用 SnackbarHost（2.6 秒，错误用错误色）。
-- **Inset 约定（2026-10-03 修复顶栏空白后拍板）**：MainScaffold 的 Scaffold 已把状态栏 inset 消化进 innerPadding，页面内嵌的 TopAppBar 必须显式 `windowInsets = WindowInsets(0, 0, 0, 0)`，否则状态栏高度被垫两次、标题与列表之间出现大段空白。全屏 Dialog（如选择照片）不经 Scaffold padding，其 TopAppBar 保留默认 inset。
+- **Inset 与 IME 约定（2026-10-03 拍板；2026-12-25 补 IME 护栏）**：① MainScaffold 的 Scaffold 已把状态栏 inset 消化进 innerPadding，页面内嵌的 TopAppBar 必须显式 `windowInsets = WindowInsets(0, 0, 0, 0)`，否则状态栏高度被垫两次、标题与列表之间出现大段空白；全屏 Dialog（如选择照片）不经 Scaffold padding，其 TopAppBar 保留默认 inset。② `AndroidManifest.xml` 中 `android:windowSoftInputMode="adjustResize"` 必须写在 `<activity>`（`MainActivity` 与 `MealDetailActivity`）上，写在 `<application>` 上无效；漏写会导致系统默认 `adjustPan` 与 Compose `imePadding()` 叠加，把顶栏顶进状态栏并在输入框下方留出整块键盘高度黑洞。
 - 全局刷新信号：一个 SharedFlow 或计数器 bump，任何写操作成功后触发，各页监听后重拉已加载范围；§8.6 的后台轮询也触发它。
 
 ### 8.1 记录页：日视图（默认子视图）
@@ -300,10 +302,10 @@ replacement_image 非空 → {base}/api/local-image?path={urlencode(replacement_
 卡片缩略图必须用 size=thumbnail（约 7KB），不要换成 preview（约 157KB，慢网下很痛）。Coil 配磁盘缓存；图片请求走同一个带 cookie 的 OkHttpClient。
 
 详情页（推荐全屏 Dialog 或新页面，便于大图缩放）：
-- 大图区：当前选中照片大图，支持双指缩放；多图时 HorizontalPager 左右滑动，显示 i / N，下方 LazyRow 缩略图条，选中高亮。照片按 photo_time 升序排列（后端只保证主行在前，不是全序，客户端必须自己排）。
+- 大图区：4:3 预览图支持多图 HorizontalPager 左右滑动、显示 i / N，下方 LazyRow 缩略图条选中高亮；**点击预览图弹出全屏看图器**（纯黑底、支持双指缩放 1x–5x / 边界钳制平移 / 双击 1x↔2.5x / 多图左右翻页并与详情页同步 / 未放大时单击或返回关闭），不在 4:3 预览框内直接缩放。照片按 photo_time 升序排列（后端只保证主行在前，不是全序，客户端必须自己排）。
 - 信息区：meal、meal_detail（全文不截断）、kcal 与 P/C/F、副行「详细时间 · 来源 · 置信度 高/中/低」。
 - 多照片组才显示「照片明细」：每张一行（缩略图、HH:mm）；形态 A 从行显示「已并入整餐估算」；形态 B 显示该张的 meal、meal_detail（2 行省略）、kcal 与 PCF。点行切换大图。
-- AI 决策折叠块（有决策才显示）：标题「🤖 AI 决策」，展开后每条：动作 · 关系、reasoning、prompt_for_gemini（标签「给 Gemini 的提示词」）。匹配范围=组内全部 asset_id（含 target_asset_id），按 rec 的日期取。
+- AI 决策折叠块（有决策才显示）：标题「🤖 AI 决策」，展开后每条：动作 · 关系、prompt_for_gemini（标签「给 Gemini 的提示词」；2026-12-25 用户确认不展示 `reasoning`）。匹配范围=组内全部 asset_id（含 target_asset_id），按 rec 的日期取。
 - 重新分析：仅当组内至少一张照片有 thumbnail_url 或 replacement_image 才显示入口（纯文本补录隐藏，后端恒 502）。
   - 点「重新分析」展开内联表单：多行输入（占位「修正说明，例：米饭只吃了一半 / 其实是玉米猪肉馅」），notes 必填，空则提交按钮禁用。
   - 提交 POST /api/reanalyze（asset_id 用主行的），进行中文案「分析中…（约半分钟）」，期间禁用表单。
@@ -328,7 +330,7 @@ replacement_image 非空 → {base}/api/local-image?path={urlencode(replacement_
 两条来源都必须保留。
 
 (a) 相册照片（GET /api/album-photos）：
-- 全屏页或 ModalBottomSheet。按日期分组的缩略图网格（LazyVerticalGrid + 日期 header），滚动到底自动加载更早 7 天：cursor 从今天开始，下一页用响应的 next_cursor；某页 dates 为空视为没有更多。
+- 独立模态页 **`PhotoPickerActivity`**（0.34 起，取代旧版零动画的 Compose `Dialog`），配自下而上滑入 / 向下滑出动画（`res/anim/modal_{enter,exit,stay}.xml`），慢提交/上传跑在 `AppContainer.appScope` 并通过 `dataSignal.bump()` 刷新首页。按日期分组的缩略图网格（LazyColumn + 日期 stickyHeader），滚动到底自动加载更早 7 天：cursor 从今天开始，下一页用响应的 next_cursor；某页 dates 为空视为没有更多。
   - **首屏到达时必须把视口钉回顶部（0.16）**：加载中列表里只有「页脚」这一个 item，7 天的照片是**插到页脚前面**的，LazyColumn 会按 key 把页脚钉在视口顶部——打开选择照片就直接停在列表最底部，最新拍的照片反而在视口上方。故空 → 有内容时 `scrollToItem(0)`，与记录页同一个根因（§8.1 有完整机制说明）。
   - 实现用的是 `LazyColumn` + 每行 3 个 `chunked` 的固定列（不是 `LazyVerticalGrid`），效果等价；显式持有 `rememberLazyListState()` 就是为了上面这次钉回顶部。
 - 多选，最多 10 张；超出 Snackbar「一次最多选择 10 张」（错误态）。选中项保存 asset_id、source、date、thumbnail_url、photo_time。**`processed: true`（已入库）的格子盖灰色遮罩 + 居中「已入库」，不可点、不参与选择**；其余照片一律正常可选，**不给任何角标**（`classified_non_food` 只在数据里保留，不在 UI 体现）——见下方约束。
@@ -548,7 +550,8 @@ android/
 | 34 | 选择照片：显示全量照片 | §8.5(a) | 是 | ✅ 0.26（已入库的遮罩标「已入库」，其余正常可选；不再显示非食物角标） |
 | 35 | 冷启动 7 天快刷 + 启动 404/反代死连接透明重试 | §3.2 / §8.1 | 是 | ✅ 0.31（冷启动固定拉最近 7 天 + 并行 `/api/dates` + 顶部刷新指示 + 缓存 7 天裁剪 + 同日置顶锚点；`ProxyRetryInterceptor` 透明排空 `frps` HTML 404 死连接池；已配地址连不上时改显重试页不再踢回填地址表单） |
 | 36 | 应用图标（可颂墨拓） | §2 | 是 | ✅ 0.32（自适应图标：拓印前景 + 纸底 `#F4EFE6` + 安卓 13 单色主题剪影；旧密度位图同步替换；模板 drawable 已删除。网页端同批换 favicon / apple-touch-icon / PWA manifest） |
-| 37 | 26 项交互/布局集中修复（含用户确认：删选择照片副标题、详情不显示 `reasoning`） | §3 / §8 / §10 / §16 | 是 | ✅ 0.33（18 类 110 单测全过，`v0.33` 已发版待真机验收） |
+| 37 | 26 项交互/布局集中修复（含用户确认：删选择照片副标题、详情不显示 `reasoning`） | §3 / §8 / §10 / §16 | 是 | ✅ 0.33（18 类 110 单测全过，`v0.33` 已发版） |
+| 38 | 真机交互修复：IME `adjustResize` + 详情页全屏看图 + `PhotoPickerActivity` 模态滑入/滑出 | §8 / §8.4 / §8.5 | 是 | ✅ 0.34（18 类 110 单测全过，`v0.34` 已发版） |
 ## 15. 建议实施顺序
 
 1. ✅ 0.1 搭环境与空壳（三 Tab、主题、Base URL、登录、OkHttp + cookie）。里程碑 A：能登录并拉到 /api/data-version。
@@ -560,7 +563,7 @@ android/
 7. ✅ 0.8 选择照片（相册多选 ≤10、按天分页、非食物照片仍可选并加角标）+ 本地上传（系统照片选择器，无 EXIF 时提示改期）。
 8. ✅ 0.10 Calo（会话管理、步骤折叠、产物分流、统计卡、删除确认卡、聊天里的餐卡可进详情）。
 9. ✅ 0.12 轮询刷新（§8.6）；剩收尾。（§8.8 的分享入口与小组件不在首期，别在这里排进去）
-10. ✅ 0.13 交互体验优化：Tab 滑动转场、周/月左右滑动切页、餐卡长按菜单、P/C/F 配色、删日视图顶栏（§14 第 26–27 行）；✅ 0.14 修正转场方向；✅ 0.15 修详情重分析反馈（关表单 + 系统 Toast，§14 第 28 行）；✅ 0.16 修刷新后视口停在旧位置（记录页 + 选择照片页，§14 第 29 行）；✅ 0.25 选择照片页非食物照片恢复可选（§14 第 33 行）；✅ 0.26 相册改为显示全量照片（§14 第 34 行）；✅ 0.33 集中修复 26 项交互/布局问题（§14 第 37 行）。首期之外还剩 §8.8（分享入口、桌面小组件）。
+10. ✅ 0.13 交互体验优化：Tab 滑动转场、周/月左右滑动切页、餐卡长按菜单、P/C/F 配色、删日视图顶栏（§14 第 26–27 行）；✅ 0.14 修正转场方向；✅ 0.15 修详情重分析反馈（关表单 + 系统 Toast，§14 第 28 行）；✅ 0.16 修刷新后视口停在旧位置（记录页 + 选择照片页，§14 第 29 行）；✅ 0.25 选择照片页非食物照片恢复可选（§14 第 33 行）；✅ 0.26 相册改为显示全量照片（§14 第 34 行）；✅ 0.33 集中修复 26 项交互/布局问题（§14 第 37 行）；✅ 0.34 修 IME `adjustResize`、详情全屏看图与 `PhotoPickerActivity` 模态动效（§14 第 38 行）。首期之外还剩 §8.8（分享入口、桌面小组件）。
 
 > 实际执行顺序与上面略有出入：0.3 先补了「下拉刷新 + 磁盘缓存」（用户反馈冷启动每次都重新加载才加的），排在第 3 步之后、第 4 步之前；
 > 0.5 又回头补了 0.4 遗留的三处半成品（卡片 🤖 角标、设置页体征、使用中 401 回登录页）；

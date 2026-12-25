@@ -77,11 +77,13 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
   private var seq = 0
 
   init {
+    loadMore()
     viewModelScope.launch {
+      var seenTick = container.serverChangeSignal.tick.value
       container.serverChangeSignal.tick.collect { tick ->
-        if (tick > 0) {
-          seq++
-          _state.value = PickerUiState()
+        if (tick > 0 && tick != seenTick) {
+          seenTick = tick
+          resetAndReload()
         }
       }
     }
@@ -161,8 +163,8 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
 
   fun consumeError() = _state.update { it.copy(error = null) }
 
-  /** 提交选中的相册照片。 */
-  fun submit(onDone: () -> Unit) {
+  /** 提交选中的相册照片（跑在 appScope 上，遵循 spec §3.3 不因离开页面取消慢请求）。 */
+  fun submit() {
     val current = _state.value
     if (current.submitting || current.selected.isEmpty()) return
 
@@ -180,7 +182,7 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
           )
         }
 
-    viewModelScope.launch {
+    container.appScope.launch {
       _state.update { it.copy(submitting = true, submittingCount = items.size, error = null) }
       try {
         val resp = repo.analyzeAlbumPhotos(items)
@@ -221,17 +223,17 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
             )
           }
         }
-        onDone()
+        container.dataSignal.bump()
       } catch (e: Exception) {
         _state.update { it.copy(submitting = false, submittingCount = 0, error = statusMessage(e)) }
       }
     }
   }
 
-  /** 本地图片：multipart 上传，服务端读 EXIF 决定日期。 */
-  fun upload(uri: Uri, onDone: () -> Unit) {
+  /** 本地图片：multipart 上传，服务端读 EXIF 决定日期（跑在 appScope 上）。 */
+  fun upload(uri: Uri) {
     if (_state.value.submitting) return
-    viewModelScope.launch {
+    container.appScope.launch {
       _state.update { it.copy(submitting = true, submittingCount = 1, error = null) }
       try {
         val resolver = getApplication<Application>().contentResolver
@@ -271,7 +273,7 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
               message = if (resp.matched) "已加入记录（已匹配到相册原图）" else "已加入记录",
             )
           }
-          onDone()
+          container.dataSignal.bump()
         }
       } catch (e: Exception) {
         _state.update { it.copy(submitting = false, submittingCount = 0, error = statusMessage(e)) }
@@ -292,16 +294,16 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
   }
 
   /** 确认改期：把刚入库的记录挪到用户选的日期。 */
-  fun fixDate(date: String, onDone: () -> Unit) {
+  fun fixDate(date: String) {
     val pending = _state.value.pendingDateFix ?: return
-    viewModelScope.launch {
+    container.appScope.launch {
       _state.update { it.copy(submitting = true) }
       try {
         if (pending.assetId.isNotBlank() && date != pending.date) {
           repo.moveRecord(pending.assetId, date)
         }
         _state.update { it.copy(submitting = false, pendingDateFix = null, message = "已加入记录") }
-        onDone()
+        container.dataSignal.bump()
       } catch (e: Exception) {
         _state.update { it.copy(submitting = false, error = statusMessage(e)) }
       }
@@ -309,9 +311,9 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
   }
 
   /** 保持当天：不发请求。 */
-  fun keepDate(onDone: () -> Unit) {
+  fun keepDate() {
     _state.update { it.copy(pendingDateFix = null, message = "已加入记录") }
-    onDone()
+    container.dataSignal.bump()
   }
 
   // ── 文案 ───────────────────────────────────────────────────────

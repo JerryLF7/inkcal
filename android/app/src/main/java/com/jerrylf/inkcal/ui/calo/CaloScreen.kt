@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -114,6 +116,19 @@ fun CaloScreen(
     if (reselectTick > 0) {
       val total = listState.layoutInfo.totalItemsCount
       if (total > 0) listState.animateScrollToItem((total - 1).coerceAtLeast(0))
+    }
+  }
+
+  // 键盘弹起时，如果原本停在底部附近，顺手把最新一条消息滚到输入框上方
+  val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+  LaunchedEffect(imeVisible) {
+    if (imeVisible) {
+      val info = listState.layoutInfo
+      val lastIndex = info.totalItemsCount - 1
+      val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+      if (lastIndex >= 0 && lastVisible >= lastIndex - 1) {
+        listState.animateScrollToItem(lastIndex)
+      }
     }
   }
 

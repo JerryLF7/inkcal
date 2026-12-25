@@ -46,11 +46,11 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.jerrylf.inkcal.MealDetailActivity
+import com.jerrylf.inkcal.PhotoPickerActivity
 import com.jerrylf.inkcal.data.AppContainer
 import com.jerrylf.inkcal.data.RecordDto
 import com.jerrylf.inkcal.domain.Periods
 import com.jerrylf.inkcal.domain.TimeFmt
-import com.jerrylf.inkcal.ui.picker.PhotoPickerScreen
 import kotlinx.coroutines.launch
 
 private enum class RecordsMode(val label: String) {
@@ -95,7 +95,6 @@ fun RecordsTab(
   val scope = rememberCoroutineScope()
 
   var mode by rememberSaveable { mutableStateOf(RecordsMode.Day) }
-  var showPicker by rememberSaveable { mutableStateOf(false) }
 
   // 旋转/进程重建后回到滑到的那一周/月
   var weekPage by rememberSaveable { mutableIntStateOf(WEEK_CENTER) }
@@ -219,7 +218,7 @@ fun RecordsTab(
           }
         }
         // 三个视图都要能进选择照片，所以放在这层而不是各自的标题栏里
-        IconButton(onClick = { showPicker = true }) {
+        IconButton(onClick = { PhotoPickerActivity.start(context) }) {
           Icon(Icons.Filled.Add, contentDescription = "选择照片")
         }
       }
@@ -378,17 +377,6 @@ fun RecordsTab(
       },
       dismissButton = {
         TextButton(enabled = !busy, onClick = { deleteTarget = null }) { Text("取消") }
-      },
-    )
-  }
-
-  if (showPicker) {
-    PhotoPickerScreen(
-      onDismiss = { showPicker = false },
-      // 加完不关窗：可以接着选下一餐；时间轴在后台先刷新
-      onAdded = {
-        rangeViewModel.invalidate()
-        dayViewModel.refresh(force = true)
       },
     )
   }

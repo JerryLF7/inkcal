@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -29,6 +30,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -62,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -75,6 +78,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import com.jerrylf.inkcal.data.DecisionDto
 import com.jerrylf.inkcal.data.PhotoDto
@@ -133,18 +138,14 @@ fun MealDetailContent(
   val scope = rememberCoroutineScope()
   val goToPage: (Int) -> Unit = { index -> scope.launch { pagerState.animateScrollToPage(index) } }
 
-  // 缩放状态跟着当前页走，翻页就复位；同时把缩略图条滚到当前页
-  var scale by remember { mutableFloatStateOf(1f) }
-  var offset by remember { mutableStateOf(Offset.Zero) }
-  var imageContainerSize by remember { mutableStateOf(IntSize.Zero) }
+  // 翻页时同步把缩略图条滚到当前页
   LaunchedEffect(pagerState.currentPage, photos.size) {
-    scale = 1f
-    offset = Offset.Zero
     if (photos.size > 1 && pagerState.currentPage in photos.indices) {
       thumbListState.animateScrollToItem(pagerState.currentPage)
     }
   }
 
+  var showFullscreen by remember { mutableStateOf(false) }
   var showForm by remember { mutableStateOf(false) }
   var notes by remember { mutableStateOf("") }
 
@@ -194,17 +195,17 @@ fun MealDetailContent(
             .imePadding()
             .verticalScroll(rememberScrollState())
       ) {
-        // 大图 + 多图翻页（clipToBounds 防止放大后盖住顶栏或下方文字）
+        // 预览图 + 多图翻页：点击进入全屏看图（双指缩放与双击放大在全屏内进行，避免在 4:3 小框内缩放）
+        val hasAnyImage = photos.any { photoFullUrl(baseUrl, it, record) != null }
         Box(
           modifier =
             Modifier.fillMaxWidth()
               .aspectRatio(4f / 3f)
               .clipToBounds()
-              .onSizeChanged { imageContainerSize = it }
               .background(MaterialTheme.colorScheme.surfaceVariant),
           contentAlignment = Alignment.Center,
         ) {
-          if (photos.none { photoFullUrl(baseUrl, it, record) != null }) {
+          if (!hasAnyImage) {
             Text(
               text = record.emoji.ifBlank { "🍽️" },
               style = MaterialTheme.typography.displaySmall,
@@ -212,96 +213,15 @@ fun MealDetailContent(
           } else {
             HorizontalPager(
               state = pagerState,
-              // 放大之后把手势让给平移，否则缩放和翻页互相抢
-              userScrollEnabled = scale <= 1.01f,
               modifier = Modifier.fillMaxSize(),
             ) { page ->
+              val url = photoFullUrl(baseUrl, photos[page], record)
               AsyncImage(
-                model = photoFullUrl(baseUrl, photos[page], record),
-                contentDescription = null,
+                model = url,
+                contentDescription = "点击全屏查看大图",
                 contentScale = ContentScale.Fit,
                 modifier =
-                  Modifier.fillMaxSize()
-                    .pointerInput(page) {
-                      detectTapGestures(
-                        onDoubleTap = {
-                          if (scale > 1.01f) {
-                            scale = 1f
-                            offset = Offset.Zero
-                          } else {
-                            scale = 2.5f
-                            offset = Offset.Zero
-                          }
-                        }
-                      )
-                    }
-                    .pointerInput(page) {
-                      val touchSlop = viewConfiguration.touchSlop
-                      awaitEachGesture {
-                        var zoom = 1f
-                        var pan = Offset.Zero
-                        var pastTouchSlop = false
-
-                        awaitFirstDown(requireUnconsumed = false)
-                        do {
-                          val event = awaitPointerEvent()
-                          val canceled = event.changes.any { it.isConsumed }
-                          if (!canceled) {
-                            val pointerCount = event.changes.count { it.pressed }
-                            val zoomChange = event.calculateZoom()
-                            val panChange = event.calculatePan()
-
-                            if (!pastTouchSlop) {
-                              zoom *= zoomChange
-                              pan += panChange
-
-                              val centroidSize = event.calculateCentroidSize(useCurrent = false)
-                              val zoomMotion = abs(1f - zoom) * centroidSize
-                              val panMotion = pan.getDistance()
-
-                              // 未放大时单指拖动不拦截，交给 HorizontalPager 与 verticalScroll
-                              val shouldZoom =
-                                pointerCount >= 2 &&
-                                  (zoomMotion > touchSlop || abs(1f - zoom) > 0.01f)
-                              val shouldPan = scale > 1.01f && panMotion > touchSlop
-
-                              if (shouldZoom || shouldPan) {
-                                pastTouchSlop = true
-                              }
-                            }
-
-                            if (pastTouchSlop && (pointerCount >= 2 || scale > 1.01f)) {
-                              if (zoomChange != 1f || panChange != Offset.Zero) {
-                                val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
-                                val nextOffset =
-                                  if (nextScale > 1.01f) {
-                                    clampOffset(
-                                      offset = offset + panChange,
-                                      scale = nextScale,
-                                      containerSize = imageContainerSize,
-                                    )
-                                  } else {
-                                    Offset.Zero
-                                  }
-                                scale = nextScale
-                                offset = nextOffset
-                              }
-                              event.changes.forEach {
-                                if (it.positionChanged()) {
-                                  it.consume()
-                                }
-                              }
-                            }
-                          }
-                        } while (!canceled && event.changes.any { it.pressed })
-                      }
-                    }
-                    .graphicsLayer(
-                      scaleX = scale,
-                      scaleY = scale,
-                      translationX = offset.x,
-                      translationY = offset.y,
-                    ),
+                  Modifier.fillMaxSize().clickable(enabled = url != null) { showFullscreen = true },
               )
             }
           }
@@ -540,6 +460,196 @@ fun MealDetailContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 24.dp),
           )
+        }
+      }
+    }
+  }
+
+  if (showFullscreen && photos.any { photoFullUrl(baseUrl, it, record) != null }) {
+    FullscreenPhotoViewer(
+      photos = photos,
+      record = record,
+      baseUrl = baseUrl,
+      initialPage = pagerState.currentPage,
+      onPageChanged = { page ->
+        if (page != pagerState.currentPage) {
+          scope.launch { pagerState.scrollToPage(page) }
+        }
+      },
+      onDismiss = { showFullscreen = false },
+    )
+  }
+}
+
+/**
+ * 全屏查看大图弹窗：纯黑底、多图左右翻页、双指缩放（1x–5x）与双击放大（1x ↔ 2.5x）、
+ * 未放大时单击或系统返回关闭。仅在点击图片打开，关闭时 `MealDetailActivity` 仍零返回拦截。
+ */
+@Composable
+private fun FullscreenPhotoViewer(
+  photos: List<PhotoDto>,
+  record: RecordDto,
+  baseUrl: String,
+  initialPage: Int,
+  onPageChanged: (Int) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val fullPagerState =
+    rememberPagerState(
+      initialPage = initialPage.coerceIn(0, (photos.size - 1).coerceAtLeast(0)),
+      pageCount = { photos.size },
+    )
+  var scale by remember { mutableFloatStateOf(1f) }
+  var offset by remember { mutableStateOf(Offset.Zero) }
+  var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+  LaunchedEffect(fullPagerState.currentPage) {
+    scale = 1f
+    offset = Offset.Zero
+    onPageChanged(fullPagerState.currentPage)
+  }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties =
+      DialogProperties(
+        usePlatformDefaultWidth = false,
+        decorFitsSystemWindows = false,
+      ),
+  ) {
+    Box(
+      modifier =
+        Modifier.fillMaxSize()
+          .background(Color.Black)
+          .onSizeChanged { containerSize = it }
+    ) {
+      HorizontalPager(
+        state = fullPagerState,
+        userScrollEnabled = scale <= 1.01f,
+        modifier = Modifier.fillMaxSize(),
+      ) { page ->
+        AsyncImage(
+          model = photoFullUrl(baseUrl, photos[page], record),
+          contentDescription = null,
+          contentScale = ContentScale.Fit,
+          modifier =
+            Modifier.fillMaxSize()
+              .clipToBounds()
+              .pointerInput(page) {
+                detectTapGestures(
+                  onTap = { if (scale <= 1.01f) onDismiss() },
+                  onDoubleTap = {
+                    if (scale > 1.01f) {
+                      scale = 1f
+                      offset = Offset.Zero
+                    } else {
+                      scale = 2.5f
+                      offset = Offset.Zero
+                    }
+                  },
+                )
+              }
+              .pointerInput(page) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                  var zoom = 1f
+                  var pan = Offset.Zero
+                  var pastTouchSlop = false
+
+                  awaitFirstDown(requireUnconsumed = false)
+                  do {
+                    val event = awaitPointerEvent()
+                    val canceled = event.changes.any { it.isConsumed }
+                    if (!canceled) {
+                      val pointerCount = event.changes.count { it.pressed }
+                      val zoomChange = event.calculateZoom()
+                      val panChange = event.calculatePan()
+
+                      if (!pastTouchSlop) {
+                        zoom *= zoomChange
+                        pan += panChange
+
+                        val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                        val zoomMotion = abs(1f - zoom) * centroidSize
+                        val panMotion = pan.getDistance()
+
+                        // 未放大时单指拖动不拦截，交给 HorizontalPager 左右翻页
+                        val shouldZoom =
+                          pointerCount >= 2 &&
+                            (zoomMotion > touchSlop || abs(1f - zoom) > 0.01f)
+                        val shouldPan = scale > 1.01f && panMotion > touchSlop
+
+                        if (shouldZoom || shouldPan) {
+                          pastTouchSlop = true
+                        }
+                      }
+
+                      if (pastTouchSlop && (pointerCount >= 2 || scale > 1.01f)) {
+                        if (zoomChange != 1f || panChange != Offset.Zero) {
+                          val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+                          val nextOffset =
+                            if (nextScale > 1.01f) {
+                              clampOffset(
+                                offset = offset + panChange,
+                                scale = nextScale,
+                                containerSize = containerSize,
+                              )
+                            } else {
+                              Offset.Zero
+                            }
+                          scale = nextScale
+                          offset = nextOffset
+                        }
+                        event.changes.forEach {
+                          if (it.positionChanged()) {
+                            it.consume()
+                          }
+                        }
+                      }
+                    }
+                  } while (!canceled && event.changes.any { it.pressed })
+                }
+              }
+              .graphicsLayer(
+                scaleX = scale,
+                scaleY = scale,
+                translationX = offset.x,
+                translationY = offset.y,
+              ),
+        )
+      }
+
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .align(Alignment.TopCenter)
+            .statusBarsPadding()
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        IconButton(
+          onClick = onDismiss,
+          modifier = Modifier.clip(CircleShape).background(Color.Black.copy(alpha = 0.5f)),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = "关闭全屏",
+            tint = Color.White,
+          )
+        }
+        if (photos.size > 1) {
+          Surface(
+            color = Color.Black.copy(alpha = 0.55f),
+            shape = MaterialTheme.shapes.medium,
+          ) {
+            Text(
+              text = "${fullPagerState.currentPage + 1} / ${photos.size}",
+              style = MaterialTheme.typography.labelMedium,
+              color = Color.White,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+          }
         }
       }
     }

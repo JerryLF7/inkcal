@@ -1,5 +1,6 @@
 package com.jerrylf.inkcal.ui.picker
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -57,8 +58,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
@@ -79,7 +78,6 @@ private const val COLUMNS = 3
 @Composable
 fun PhotoPickerScreen(
   onDismiss: () -> Unit,
-  onAdded: () -> Unit,
   viewModel: PickerViewModel = viewModel(),
 ) {
   val state by viewModel.state.collectAsStateWithLifecycle()
@@ -87,14 +85,13 @@ fun PhotoPickerScreen(
   val snackbarHostState = remember { SnackbarHostState() }
   var showDatePicker by remember { mutableStateOf(false) }
 
+  // 分析提交进行中禁止系统返回键意外关闭页面
+  BackHandler(enabled = state.submitting) {}
+
   val uploadLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-      if (uri != null) viewModel.upload(uri, onAdded)
+      if (uri != null) viewModel.upload(uri)
     }
-
-  LaunchedEffect(Unit) {
-    viewModel.resetAndReload()
-  }
 
   LaunchedEffect(state.message) {
     state.message?.let {
@@ -109,143 +106,138 @@ fun PhotoPickerScreen(
     }
   }
 
-  Dialog(
-    onDismissRequest = { if (!state.submitting) onDismiss() },
-    properties = DialogProperties(usePlatformDefaultWidth = false),
-  ) {
-    Surface(modifier = Modifier.fillMaxSize()) {
-      Column(modifier = Modifier.fillMaxSize()) {
-        TopAppBar(
-          title = { Text("选择照片") },
-          navigationIcon = {
-            IconButton(onClick = onDismiss, enabled = !state.submitting) {
-              Icon(Icons.Filled.Close, contentDescription = "关闭")
-            }
-          },
-          actions = {
-            TextButton(
-              onClick = {
-                uploadLauncher.launch(
-                  PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
-              },
-              enabled = !state.submitting,
-            ) {
-              Text("本地图片")
-            }
-          },
-        )
-
-        Text(
-          text = "已选 ${state.selectedCount} / $MAX_SELECTION" +
-            if (state.overLimit) "（已达上限）" else "",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-
-        Box(modifier = Modifier.weight(1f)) {
-          val listState = rememberLazyListState()
-
-          // 首屏数据是「插到页脚前面」的：加载中列表里只有页脚这一个 item，
-          // 等 7 天的照片插进来时 LazyColumn 会按 key 把页脚钉在视口顶部，
-          // 于是打开选择照片直接停在列表最底部（症状：最新拍的照片不在最上面，
-          // 得把列表往下拖才看得到）。空 → 有内容时把视口钉回顶部。
-          // 与记录页同一个根因，那边见 RecordsScreen 的注释。
-          var hadContent by remember { mutableStateOf(false) }
-          LaunchedEffect(state.days.isNotEmpty()) {
-            if (state.days.isNotEmpty() && !hadContent) listState.scrollToItem(0)
-            hadContent = state.days.isNotEmpty()
+  Surface(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
+      TopAppBar(
+        title = { Text("选择照片") },
+        navigationIcon = {
+          IconButton(onClick = onDismiss, enabled = !state.submitting) {
+            Icon(Icons.Filled.Close, contentDescription = "关闭")
           }
-
-          LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-            state.days.forEach { day ->
-              stickyHeader(key = "day-${day.date}") {
-                DayHeader(day)
-              }
-              items(day.photos.chunked(COLUMNS), key = { row -> "row-${row.first().assetId}" }) { row ->
-                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp)) {
-                  row.forEach { photo ->
-                    PhotoCell(
-                      photo = photo,
-                      baseUrl = baseUrl,
-                      selected = photo.assetId in state.selected,
-                      onToggle = { viewModel.toggle(photo) },
-                      modifier = Modifier.weight(1f),
-                    )
-                  }
-                  repeat(COLUMNS - row.size) { Box(modifier = Modifier.weight(1f)) {} }
-                }
-              }
-            }
-
-            item(key = "footer") {
-              // 只在页脚被组合出来（即滚到底）时才拉下一页。**不能**把 days.size 当 key，
-              // 否则每次追加都会重新触发，一路把整本相册拉完。
-              LaunchedEffect(Unit) { viewModel.loadMore() }
-              Box(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
-                contentAlignment = Alignment.Center,
-              ) {
-                when {
-                  state.atEnd ->
-                    Text(
-                      "没有更多照片了",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                  state.loading -> CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                  // 内容不足一屏时页脚会一直可见、LaunchedEffect 不会重跑，留个手动出口
-                  else -> TextButton(onClick = viewModel::loadMore) { Text("加载更多") }
-                }
-              }
-            }
+        },
+        actions = {
+          TextButton(
+            onClick = {
+              uploadLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+              )
+            },
+            enabled = !state.submitting,
+          ) {
+            Text("本地图片")
           }
+        },
+      )
 
-          SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 8.dp),
-          )
+      Text(
+        text = "已选 ${state.selectedCount} / $MAX_SELECTION" +
+          if (state.overLimit) "（已达上限）" else "",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+      )
+
+      Box(modifier = Modifier.weight(1f)) {
+        val listState = rememberLazyListState()
+
+        // 首屏数据是「插到页脚前面」的：加载中列表里只有页脚这一个 item，
+        // 等 7 天的照片插进来时 LazyColumn 会按 key 把页脚钉在视口顶部，
+        // 于是打开选择照片直接停在列表最底部（症状：最新拍的照片不在最上面，
+        // 得把列表往下拖才看得到）。空 → 有内容时把视口钉回顶部。
+        // 与记录页同一个根因，那边见 RecordsScreen 的注释。
+        var hadContent by remember { mutableStateOf(false) }
+        LaunchedEffect(state.days.isNotEmpty()) {
+          if (state.days.isNotEmpty() && !hadContent) listState.scrollToItem(0)
+          hadContent = state.days.isNotEmpty()
         }
 
-        HorizontalDivider()
-        Surface(modifier = Modifier.fillMaxWidth()) {
-          Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
-            if (state.submitting) {
-              LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-              Text(
-                text =
-                  if (state.submittingCount > 0) {
-                    "正在分析 ${state.submittingCount} 张照片（同一餐会合并为一条记录）…"
-                  } else {
-                    "分析中…"
-                  },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-              )
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+          state.days.forEach { day ->
+            stickyHeader(key = "day-${day.date}") {
+              DayHeader(day)
             }
-            Row(
-              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
+            items(day.photos.chunked(COLUMNS), key = { row -> "row-${row.first().assetId}" }) { row ->
+              Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp)) {
+                row.forEach { photo ->
+                  PhotoCell(
+                    photo = photo,
+                    baseUrl = baseUrl,
+                    selected = photo.assetId in state.selected,
+                    onToggle = { viewModel.toggle(photo) },
+                    modifier = Modifier.weight(1f),
+                  )
+                }
+                repeat(COLUMNS - row.size) { Box(modifier = Modifier.weight(1f)) {} }
+              }
+            }
+          }
+
+          item(key = "footer") {
+            // 只在页脚被组合出来（即滚到底）时才拉下一页。**不能**把 days.size 当 key，
+            // 否则每次追加都会重新触发，一路把整本相册拉完。
+            LaunchedEffect(Unit) { viewModel.loadMore() }
+            Box(
+              modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+              contentAlignment = Alignment.Center,
             ) {
-              Text(
-                text = "已选 ${state.selectedCount} 张",
-                style = MaterialTheme.typography.bodyMedium,
-              )
-              TextButton(
-                onClick = viewModel::clearSelection,
-                enabled = state.selectedCount > 0 && !state.submitting,
-              ) {
-                Text("清除")
+              when {
+                state.atEnd ->
+                  Text(
+                    "没有更多照片了",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                state.loading -> CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                // 内容不足一屏时页脚会一直可见、LaunchedEffect 不会重跑，留个手动出口
+                else -> TextButton(onClick = viewModel::loadMore) { Text("加载更多") }
               }
-              Spacer(modifier = Modifier.weight(1f))
-              Button(
-                onClick = { viewModel.submit(onAdded) },
-                enabled = state.selectedCount > 0 && !state.submitting,
-              ) {
-                Text(if (state.submitting) "分析中…" else "分析")
-              }
+            }
+          }
+        }
+
+        SnackbarHost(
+          hostState = snackbarHostState,
+          modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 8.dp),
+        )
+      }
+
+      HorizontalDivider()
+      Surface(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+          if (state.submitting) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Text(
+              text =
+                if (state.submittingCount > 0) {
+                  "正在分析 ${state.submittingCount} 张照片（同一餐会合并为一条记录）…"
+                } else {
+                  "分析中…"
+                },
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "已选 ${state.selectedCount} 张",
+              style = MaterialTheme.typography.bodyMedium,
+            )
+            TextButton(
+              onClick = viewModel::clearSelection,
+              enabled = state.selectedCount > 0 && !state.submitting,
+            ) {
+              Text("清除")
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            Button(
+              onClick = { viewModel.submit() },
+              enabled = state.selectedCount > 0 && !state.submitting,
+            ) {
+              Text(if (state.submitting) "分析中…" else "分析")
             }
           }
         }
@@ -256,14 +248,14 @@ fun PhotoPickerScreen(
   // 本地图片没读到 EXIF：让用户确认或改期
   state.pendingDateFix?.let { pending ->
     AlertDialog(
-      onDismissRequest = { viewModel.keepDate(onAdded) },
+      onDismissRequest = { viewModel.keepDate() },
       title = { Text("没有拍摄时间") },
       text = { Text("这张图没有 EXIF 拍摄时间，暂时记在 ${pending.date}。要改到别的日期吗？") },
       confirmButton = {
         TextButton(onClick = { showDatePicker = true }) { Text("改日期") }
       },
       dismissButton = {
-        TextButton(onClick = { viewModel.keepDate(onAdded) }) { Text("保持当天") }
+        TextButton(onClick = { viewModel.keepDate() }) { Text("保持当天") }
       },
     )
   }
@@ -275,7 +267,7 @@ fun PhotoPickerScreen(
       confirmButton = {
         TextButton(
           onClick = {
-            pickerState.selectedDateMillis?.let { viewModel.fixDate(TimeFmt.dateFromPickerMillis(it), onAdded) }
+            pickerState.selectedDateMillis?.let { viewModel.fixDate(TimeFmt.dateFromPickerMillis(it)) }
             showDatePicker = false
           }
         ) {
