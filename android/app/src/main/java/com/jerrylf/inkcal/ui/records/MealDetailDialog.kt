@@ -3,10 +3,16 @@ package com.jerrylf.inkcal.ui.records
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -16,19 +22,21 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -40,6 +48,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,13 +60,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.jerrylf.inkcal.data.DecisionDto
@@ -67,11 +83,13 @@ import com.jerrylf.inkcal.domain.Decisions
 import com.jerrylf.inkcal.domain.ImageUrl
 import com.jerrylf.inkcal.domain.MealGrouping
 import com.jerrylf.inkcal.domain.TimeFmt
+import com.jerrylf.inkcal.theme.ConfidenceLow
 import com.jerrylf.inkcal.theme.MacroCarbs
 import com.jerrylf.inkcal.theme.MacroFat
 import com.jerrylf.inkcal.theme.MacroProtein
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** 两步确认的自动还原时间。 */
@@ -111,15 +129,20 @@ fun MealDetailContent(
 ) {
   val photos = remember(record) { MealGrouping.sortedPhotos(record) }
   val pagerState = rememberPagerState(pageCount = { photos.size })
+  val thumbListState = rememberLazyListState()
   val scope = rememberCoroutineScope()
   val goToPage: (Int) -> Unit = { index -> scope.launch { pagerState.animateScrollToPage(index) } }
 
-  // 缩放状态跟着当前页走，翻页就复位
+  // 缩放状态跟着当前页走，翻页就复位；同时把缩略图条滚到当前页
   var scale by remember { mutableFloatStateOf(1f) }
   var offset by remember { mutableStateOf(Offset.Zero) }
-  LaunchedEffect(pagerState.currentPage) {
+  var imageContainerSize by remember { mutableStateOf(IntSize.Zero) }
+  LaunchedEffect(pagerState.currentPage, photos.size) {
     scale = 1f
     offset = Offset.Zero
+    if (photos.size > 1 && pagerState.currentPage in photos.indices) {
+      thumbListState.animateScrollToItem(pagerState.currentPage)
+    }
   }
 
   var showForm by remember { mutableStateOf(false) }
@@ -146,34 +169,38 @@ fun MealDetailContent(
     photos.any { it.thumbnailUrl.isNotBlank() } || record.replacementImage.isNotBlank()
 
   Surface(modifier = Modifier.fillMaxSize()) {
-    Column(
-      modifier =
-        Modifier.fillMaxSize()
-          .statusBarsPadding()
-          .navigationBarsPadding()
-          .imePadding()
-          .verticalScroll(rememberScrollState())
-    ) {
-      Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        IconButton(onClick = onClose) {
-          Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-        }
-        Text(
-          text = record.meal.ifBlank { "未命名" },
-          style = MaterialTheme.typography.titleMedium,
-          fontWeight = FontWeight.SemiBold,
-          modifier = Modifier.weight(1f),
-        )
-      }
+    Column(modifier = Modifier.fillMaxSize()) {
+      // 外层 Scaffold 已清零 contentWindowInsets，这里保留 TopAppBar 默认状态栏 inset
+      TopAppBar(
+        title = {
+          Text(
+            text = record.meal.ifBlank { "未命名" },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        },
+        navigationIcon = {
+          IconButton(onClick = onClose) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+          }
+        },
+      )
 
-        // 大图 + 多图翻页
+      Column(
+        modifier =
+          Modifier.fillMaxWidth()
+            .weight(1f)
+            .navigationBarsPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+      ) {
+        // 大图 + 多图翻页（clipToBounds 防止放大后盖住顶栏或下方文字）
         Box(
           modifier =
             Modifier.fillMaxWidth()
               .aspectRatio(4f / 3f)
+              .clipToBounds()
+              .onSizeChanged { imageContainerSize = it }
               .background(MaterialTheme.colorScheme.surfaceVariant),
           contentAlignment = Alignment.Center,
         ) {
@@ -195,11 +222,78 @@ fun MealDetailContent(
                 contentScale = ContentScale.Fit,
                 modifier =
                   Modifier.fillMaxSize()
-                    .pointerInput(pagerState.currentPage) {
-                      detectTransformGestures { _, pan, zoom, _ ->
-                        val next = (scale * zoom).coerceIn(1f, 5f)
-                        scale = next
-                        offset = if (next > 1f) offset + pan else Offset.Zero
+                    .pointerInput(page) {
+                      detectTapGestures(
+                        onDoubleTap = {
+                          if (scale > 1.01f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                          } else {
+                            scale = 2.5f
+                            offset = Offset.Zero
+                          }
+                        }
+                      )
+                    }
+                    .pointerInput(page) {
+                      val touchSlop = viewConfiguration.touchSlop
+                      awaitEachGesture {
+                        var zoom = 1f
+                        var pan = Offset.Zero
+                        var pastTouchSlop = false
+
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                          val event = awaitPointerEvent()
+                          val canceled = event.changes.any { it.isConsumed }
+                          if (!canceled) {
+                            val pointerCount = event.changes.count { it.pressed }
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+
+                            if (!pastTouchSlop) {
+                              zoom *= zoomChange
+                              pan += panChange
+
+                              val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                              val zoomMotion = abs(1f - zoom) * centroidSize
+                              val panMotion = pan.getDistance()
+
+                              // 未放大时单指拖动不拦截，交给 HorizontalPager 与 verticalScroll
+                              val shouldZoom =
+                                pointerCount >= 2 &&
+                                  (zoomMotion > touchSlop || abs(1f - zoom) > 0.01f)
+                              val shouldPan = scale > 1.01f && panMotion > touchSlop
+
+                              if (shouldZoom || shouldPan) {
+                                pastTouchSlop = true
+                              }
+                            }
+
+                            if (pastTouchSlop && (pointerCount >= 2 || scale > 1.01f)) {
+                              if (zoomChange != 1f || panChange != Offset.Zero) {
+                                val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+                                val nextOffset =
+                                  if (nextScale > 1.01f) {
+                                    clampOffset(
+                                      offset = offset + panChange,
+                                      scale = nextScale,
+                                      containerSize = imageContainerSize,
+                                    )
+                                  } else {
+                                    Offset.Zero
+                                  }
+                                scale = nextScale
+                                offset = nextOffset
+                              }
+                              event.changes.forEach {
+                                if (it.positionChanged()) {
+                                  it.consume()
+                                }
+                              }
+                            }
+                          }
+                        } while (!canceled && event.changes.any { it.pressed })
                       }
                     }
                     .graphicsLayer(
@@ -215,7 +309,7 @@ fun MealDetailContent(
           if (photos.size > 1) {
             Surface(
               color = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f),
-              shape = RoundedCornerShape(12.dp),
+              shape = MaterialTheme.shapes.medium,
               modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp),
             ) {
               Text(
@@ -230,8 +324,10 @@ fun MealDetailContent(
         // 缩略图条
         if (photos.size > 1) {
           LazyRow(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            state = thumbListState,
+            contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
           ) {
             itemsIndexed(photos, key = { _, photo -> photo.assetId }) { index, photo ->
               val selected = index == pagerState.currentPage
@@ -241,14 +337,14 @@ fun MealDetailContent(
                 contentScale = ContentScale.Crop,
                 modifier =
                   Modifier.size(52.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(MaterialTheme.shapes.small)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .then(
                       if (selected) {
                         Modifier.border(
                           width = 2.dp,
                           color = MaterialTheme.colorScheme.primary,
-                          shape = RoundedCornerShape(6.dp),
+                          shape = MaterialTheme.shapes.small,
                         )
                       } else {
                         Modifier
@@ -261,7 +357,7 @@ fun MealDetailContent(
         }
 
         Column(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+          modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           Row(verticalAlignment = Alignment.CenterVertically) {
@@ -283,15 +379,26 @@ fun MealDetailContent(
           if (record.mealDetail.isNotBlank()) {
             Text(text = record.mealDetail, style = MaterialTheme.typography.bodyMedium)
           }
+          val metaPrefix =
+            listOf(TimeFmt.detailTime(record.photoTime), sourceLabel(record))
+              .filter { it.isNotBlank() }
+              .joinToString(" · ")
+          val confText = confidenceLabel(record.confidence)
           Text(
             text =
-              listOf(
-                  TimeFmt.detailTime(record.photoTime),
-                  sourceLabel(record),
-                  confidenceLabel(record.confidence),
-                )
-                .filter { it.isNotBlank() }
-                .joinToString(" · "),
+              buildAnnotatedString {
+                if (metaPrefix.isNotBlank()) {
+                  append(metaPrefix)
+                  if (confText.isNotBlank()) append(" · ")
+                }
+                if (record.confidence == "low" && confText.isNotBlank()) {
+                  withStyle(SpanStyle(color = ConfidenceLow, fontWeight = FontWeight.Medium)) {
+                    append(confText)
+                  }
+                } else {
+                  append(confText)
+                }
+              },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -327,73 +434,103 @@ fun MealDetailContent(
 
           HorizontalDivider()
 
-          if (canReanalyze) {
-            if (showForm) {
-              OutlinedTextField(
-                value = notes,
-                onValueChange = { notes = it },
-                label = { Text("修正说明") },
-                placeholder = { Text(REANALYZE_PLACEHOLDER) },
-                minLines = 3,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-              )
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                  onClick = {
-                    onReanalyze(notes) {
-                      // 成功后关表单并清空（失败时外层不调，notes 原样保留）
-                      showForm = false
-                      notes = ""
-                    }
-                  },
-                  enabled = !busy && notes.isNotBlank(),
-                ) {
-                  Text(if (busy) "分析中…（约半分钟）" else "提交")
-                }
-                TextButton(onClick = { showForm = false }, enabled = !busy) { Text("取消") }
-              }
-            } else {
-              OutlinedButton(
-                onClick = {
-                  // 打开表单就解除删除武装态，避免两个危险动作叠在一起
-                  mealArmed = false
-                  photoArmedId = null
-                  showForm = true
-                },
-                enabled = !busy,
-              ) {
-                Text("重新分析")
-              }
-            }
-          }
-
-          if (mealArmed) {
-            Button(
-              onClick = {
-                mealArmed = false
-                onDeleteMeal()
-              },
+          if (canReanalyze && showForm) {
+            OutlinedTextField(
+              value = notes,
+              onValueChange = { notes = it },
+              label = { Text("修正说明") },
+              placeholder = { Text(REANALYZE_PLACEHOLDER) },
+              minLines = 3,
               enabled = !busy,
+              modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
             ) {
-              Text("确认删除整餐？")
+              Button(
+                onClick = {
+                  onReanalyze(notes) {
+                    // 成功后关表单并清空（失败时外层不调，notes 原样保留）
+                    showForm = false
+                    notes = ""
+                  }
+                },
+                enabled = !busy && notes.isNotBlank(),
+              ) {
+                if (busy) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text("分析中…（约半分钟）")
+                } else {
+                  Text("提交")
+                }
+              }
+              TextButton(onClick = { showForm = false }, enabled = !busy) { Text("取消") }
             }
-          } else {
-            OutlinedButton(
-              onClick = {
+            DeleteMealButton(
+              armed = mealArmed,
+              enabled = !busy,
+              onArm = {
                 showForm = false
                 mealArmed = true
               },
-              enabled = !busy,
+              onConfirm = {
+                mealArmed = false
+                onDeleteMeal()
+              },
+            )
+          } else {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-              Text("删除整餐")
+              if (canReanalyze) {
+                OutlinedButton(
+                  onClick = {
+                    // 打开表单就解除删除武装态，避免两个危险动作叠在一起
+                    mealArmed = false
+                    photoArmedId = null
+                    showForm = true
+                  },
+                  enabled = !busy,
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                  modifier = Modifier.weight(1f),
+                ) {
+                  Text("重新分析", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+              }
+              DeleteMealButton(
+                armed = mealArmed,
+                enabled = !busy,
+                onArm = {
+                  showForm = false
+                  mealArmed = true
+                },
+                onConfirm = {
+                  mealArmed = false
+                  onDeleteMeal()
+                },
+                modifier = Modifier.weight(1f),
+              )
             }
           }
 
-          if (busy) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+          if (busy && !showForm) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
               CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-              Text("  处理中…", style = MaterialTheme.typography.labelSmall)
+              Text(
+                text = "处理中…",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
             }
           }
 
@@ -407,6 +544,52 @@ fun MealDetailContent(
       }
     }
   }
+}
+
+@Composable
+private fun DeleteMealButton(
+  armed: Boolean,
+  enabled: Boolean,
+  onArm: () -> Unit,
+  onConfirm: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  if (armed) {
+    Button(
+      onClick = onConfirm,
+      enabled = enabled,
+      colors =
+        ButtonDefaults.buttonColors(
+          containerColor = MaterialTheme.colorScheme.error,
+          contentColor = MaterialTheme.colorScheme.onError,
+        ),
+      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+      modifier = modifier,
+    ) {
+      Text("确认删除整餐？", maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+  } else {
+    OutlinedButton(
+      onClick = onArm,
+      enabled = enabled,
+      colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+      modifier = modifier,
+    ) {
+      Text("删除整餐", maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+  }
+}
+
+private fun clampOffset(offset: Offset, scale: Float, containerSize: IntSize): Offset {
+  if (scale <= 1f || containerSize.width == 0 || containerSize.height == 0) return Offset.Zero
+  val maxX = (containerSize.width * (scale - 1f)) / 2f
+  val maxY = (containerSize.height * (scale - 1f)) / 2f
+  return Offset(
+    x = offset.x.coerceIn(-maxX, maxX),
+    y = offset.y.coerceIn(-maxY, maxY),
+  )
+}
 
 /** 单张照片一行：缩略图、时间，以及形态 A/B 各自的明细。 */
 @Composable
@@ -433,7 +616,7 @@ private fun PhotoRow(
       contentScale = ContentScale.Crop,
       modifier =
         Modifier.size(40.dp)
-          .clip(RoundedCornerShape(6.dp))
+          .clip(MaterialTheme.shapes.small)
           .background(MaterialTheme.colorScheme.surfaceVariant),
     )
 
@@ -491,19 +674,38 @@ private fun PhotoRow(
   }
 }
 
-/** 🤖 AI 决策折叠块。 */
+/** 🤖 AI 决策折叠块（不展示 reasoning，仅保留动作结论与给 Gemini 的提示词）。 */
 @Composable
 private fun DecisionBlock(decisions: List<DecisionDto>) {
   var expanded by remember { mutableStateOf(false) }
 
-  Column {
-    TextButton(onClick = { expanded = !expanded }) {
-      Text(if (expanded) "🤖 AI 决策 ▴" else "🤖 AI 决策（${decisions.size}）▾")
+  Column(modifier = Modifier.fillMaxWidth()) {
+    Row(
+      modifier =
+        Modifier.fillMaxWidth()
+          .clip(MaterialTheme.shapes.small)
+          .clickable { expanded = !expanded }
+          .padding(vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Text(
+        text = "🤖 AI 决策（${decisions.size}）",
+        style = MaterialTheme.typography.titleSmall,
+      )
+      Icon(
+        imageVector =
+          if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+        contentDescription = if (expanded) "收起" else "展开",
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
     }
     if (expanded) {
-      decisions.forEach { decision ->
+      decisions.forEachIndexed { index, decision ->
         Column(
-          modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+          modifier =
+            Modifier.fillMaxWidth()
+              .padding(top = if (index == 0) 4.dp else 0.dp, bottom = 10.dp),
           verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
           Text(
