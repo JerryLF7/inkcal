@@ -56,6 +56,9 @@ class RangeViewModel(app: Application) : AndroidViewModel(app) {
   /** 已请求过的区间 key -> (start, end)，用于去重与 invalidate 重拉。 */
   private val requested = mutableMapOf<String, Pair<String, String>>()
 
+  /** 切服重置代次：递增后丢弃旧服务器仍在途的响应，防止污染新服务器状态。 */
+  private var generation = 0
+
   init {
     viewModelScope.launch { container.bmrCache.ensureLoaded() }
   }
@@ -65,11 +68,13 @@ class RangeViewModel(app: Application) : AndroidViewModel(app) {
     if (start.isBlank() || end.isBlank()) return
     val key = "$start..$end"
     if (requested.putIfAbsent(key, start to end) != null) return
+    val gen = generation
 
     viewModelScope.launch {
       updateChunk(key) { it.copy(loading = true, error = null) }
       try {
         val resp = repo.recordsInRange(start, end)
+        if (gen != generation) return@launch
         updateChunk(key) {
           it.copy(
             loading = false,
@@ -79,11 +84,20 @@ class RangeViewModel(app: Application) : AndroidViewModel(app) {
           )
         }
       } catch (e: Exception) {
+        if (gen != generation) return@launch
         // 失败就移出去重表，下次滚回来可以重试
         requested.remove(key)
         updateChunk(key) { it.copy(loading = false, error = e.message ?: e.javaClass.simpleName) }
       }
     }
+  }
+
+  /** 原地重拉单个区间（下拉刷新 / 错误重试）。保留已有数据避免界面闪空。 */
+  fun reload(start: String, end: String) {
+    if (start.isBlank() || end.isBlank()) return
+    val key = "$start..$end"
+    requested.remove(key)
+    load(start, end)
   }
 
   /**
@@ -97,6 +111,14 @@ class RangeViewModel(app: Application) : AndroidViewModel(app) {
     val ranges = requested.values.toList()
     requested.clear()
     ranges.forEach { (start, end) -> load(start, end) }
+  }
+
+  /** 切换服务器时清空所有区间缓存与去重表，并丢弃在途旧请求。 */
+  fun reset() {
+    generation++
+    requested.clear()
+    _state.value = RangeUiState()
+    viewModelScope.launch { container.bmrCache.ensureLoaded() }
   }
 
   private fun updateChunk(key: String, transform: (RangeChunk) -> RangeChunk) {

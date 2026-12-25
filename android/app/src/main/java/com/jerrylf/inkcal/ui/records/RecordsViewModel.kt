@@ -47,6 +47,8 @@ data class RecordsUiState(
   val error: String? = null,
   /** 已经翻到最早一条记录，不用再往下拉。 */
   val atEnd: Boolean = false,
+  /** 月视图跳日期且正在往前拉取旧分片时的目标日期，用于显示进度提示。 */
+  val jumpingToDate: String? = null,
 )
 
 /**
@@ -85,9 +87,13 @@ class RecordsViewModel(app: Application) : AndroidViewModel(app) {
 
   private val decisionsRequested = mutableSetOf<String>()
 
-  /** 详情页写操作进行中，用于禁用按钮防重复提交。 */
+  /** 详情页/长按菜单写操作进行中，用于禁用按钮防重复提交。 */
   private val _busy = MutableStateFlow(false)
   val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+  /** 写操作进行中的文案提示（例如「正在重新分析…」）。 */
+  private val _busyLabel = MutableStateFlow<String?>(null)
+  val busyLabel: StateFlow<String?> = _busyLabel.asStateFlow()
 
   private val _toast = MutableStateFlow<String?>(null)
   val toast: StateFlow<String?> = _toast.asStateFlow()
@@ -144,11 +150,21 @@ class RecordsViewModel(app: Application) : AndroidViewModel(app) {
    */
   fun jumpTo(date: String) {
     viewModelScope.launch {
-      var guard = 0
-      while (true) {
-        val earliest = earliestLoaded ?: break
-        if (earliest <= date || _state.value.atEnd || guard++ >= 60) break
-        loadMoreSync(earliest)
+      val initialEarliest = earliestLoaded
+      if (initialEarliest != null && initialEarliest > date && !_state.value.atEnd) {
+        _state.update { it.copy(jumpingToDate = date) }
+        try {
+          var guard = 0
+          while (true) {
+            val earliest = earliestLoaded ?: break
+            if (earliest <= date || _state.value.atEnd || guard++ >= 60) break
+            loadMoreSync(earliest)
+            // 拉取失败或被新请求抢占时 earliestLoaded 未推进，立刻退出防空转
+            if (earliestLoaded == earliest) break
+          }
+        } finally {
+          _state.update { it.copy(jumpingToDate = null) }
+        }
       }
       _scrollTarget.value = date
     }
@@ -207,14 +223,33 @@ class RecordsViewModel(app: Application) : AndroidViewModel(app) {
     _toast.value = null
   }
 
+  /** 切换服务器时清空内存态并重新按冷启动窗口拉取。 */
+  fun resetForServerSwitch() {
+    seq++
+    loadedRecords = emptyList()
+    burns = emptyMap()
+    earliestLoaded = null
+    minDate = null
+    decisionsRequested.clear()
+    _decisionsByDate.value = emptyMap()
+    _scrollTarget.value = null
+    _toast.value = null
+    _state.value = RecordsUiState(initialLoading = true)
+    viewModelScope.launch { reloadAll(coldStart = true, showSpinner = true) }
+  }
+
   /**
    * 重新分析。成功后**必须重拉分组**：组级联合重估会把形态 B 的从行清零，
    * 只听响应里的 record 会让详情页显示过期数据（spec §8.4）。
    */
   fun reanalyze(assetId: String, notes: String, onSuccess: () -> Unit = {}) {
-    if (_busy.value) return
+    if (_busy.value) {
+      _toast.value = "上一个操作正在进行中，请稍候"
+      return
+    }
     viewModelScope.launch {
       _busy.value = true
+      _busyLabel.value = "正在重新分析…"
       try {
         val resp = repo.reanalyze(assetId, notes)
         val kcal = resp.record?.calories?.roundToInt()
@@ -223,16 +258,22 @@ class RecordsViewModel(app: Application) : AndroidViewModel(app) {
         onSuccess()
       } catch (e: Exception) {
         _toast.value = "重新分析失败: ${message(e)}"
+      } finally {
+        _busy.value = false
+        _busyLabel.value = null
       }
-      _busy.value = false
     }
   }
 
   /** photoOnly=true 只移除一张照片，否则删整餐。 */
   fun delete(assetId: String, photoOnly: Boolean, onSuccess: () -> Unit = {}) {
-    if (_busy.value) return
+    if (_busy.value) {
+      _toast.value = "上一个操作正在进行中，请稍候"
+      return
+    }
     viewModelScope.launch {
       _busy.value = true
+      _busyLabel.value = if (photoOnly) "正在移除照片…" else "正在删除整餐…"
       try {
         val resp = repo.deleteRecord(assetId, if (photoOnly) "photo" else "meal")
         if (photoOnly) {
@@ -247,8 +288,10 @@ class RecordsViewModel(app: Application) : AndroidViewModel(app) {
         onSuccess()
       } catch (e: Exception) {
         _toast.value = "删除失败: ${message(e)}"
+      } finally {
+        _busy.value = false
+        _busyLabel.value = null
       }
-      _busy.value = false
     }
   }
 
