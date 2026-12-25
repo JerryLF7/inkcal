@@ -152,11 +152,12 @@ fun RecordsTab(
     }
   }
 
-  // 切换服务器后清空内存缓存并重新拉取
+  // 切换服务器后清空内存缓存并重新拉取（记下已处理的 tick，避免旋转/重建重复清空）
   val serverSignal = container.serverChangeSignal
   val serverTick by serverSignal.tick.collectAsStateWithLifecycle()
+  var lastServerTick by rememberSaveable { mutableIntStateOf(serverTick) }
   LaunchedEffect(serverTick) {
-    if (serverTick > 0) {
+    if (serverTick > 0 && serverTick != lastServerTick) {
       dayViewModel.resetForServerSwitch()
       rangeViewModel.reset()
       when (mode) {
@@ -166,6 +167,7 @@ fun RecordsTab(
         RecordsMode.Day -> {}
       }
     }
+    lastServerTick = serverTick
   }
 
   val requestReanalyze: (RecordDto) -> Unit = { record ->
@@ -263,19 +265,7 @@ fun RecordsTab(
       }
 
       Box(modifier = Modifier.weight(1f)) {
-        if (busy) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-          LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-          Text(
-            text = busyLabel ?: "操作进行中…",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-          )
-        }
-      }
-
-      when (mode) {
+        when (mode) {
           RecordsMode.Day ->
             RecordsScreen(
               viewModel = dayViewModel,
