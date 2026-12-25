@@ -4,6 +4,8 @@
 > 事实来源：`web/server.py`、`src/db.py`、`web/ui/src/**`（截至 2026-09-30）。文档与代码冲突时以代码为准，并回来改本文。
 > 项目规则见根目录 `AGENTS.md`，尤其 §1「绝对边界」，实现客户端时同样适用。
 >
+> **实现进度（0.33，2026-12-25）**：**集中修复 26 项交互与布局问题并发布 `v0.33`（待真机验收）**。① 登录与壳层：登录 401/429 留在登录表单并内联报错（`LoginResult` + `loginError`）；锁定深色主题与暗色系统栏；统一语义色与圆角令牌（`theme/Color.kt` / `InkcalShapes`）；`MainScaffold` 改用 `AnimatedContent`（M3 fade through）+ `rememberSaveableStateHolder` 保留 Tab 状态、支持重点击回顶、补全 Filled/Outlined 双态图标（Calo 内联聊天气泡矢量），IME 弹出时隐藏底栏并 `consumeWindowInsets` 防双垫；`SetupScreen` 补 `ImeAction` 与密码显隐；新增 `AppContainer.serverChangeSignal` 在切服务器时重置全部页面内存状态。② 记录/周/月/餐卡：统一 16dp 水平边距；`DateSeparator` 改两行紧凑排版防折行；`ArrowHeader` 严格居中；周视图改 `PullToRefreshBox` + `LazyColumn` 吸顶，柱图补图例/参考线/选中高亮/固定高度信息栏防跳动并去重空态；月视图补加载条与重试、未来日期置灰禁点、今天改底色+圆点防双圈；`jumpTo` 显示跳转进度、`today` 随前台刷新；长按菜单改触觉反馈 + `ModalBottomSheet` 并补顶部非阻塞进度条与防吞点击；餐卡低置信度高亮、`×N` 内嵌缩略图。③ 详情页：固定 `TopAppBar`、大图 `clipToBounds` + 缩放边界 + 双击缩放、单图间距与缩略图联动居中、并排操作按钮与危险色删除态、去重 loading、低置信度高亮；**按用户确认不显示 `decision.reasoning`**。④ Calo：多张删除确认卡按 `(messageId, assetId)` 独立状态并精确传参、删除成功 Snackbar 提示；历史会话抽屉改 `LazyColumn` 可滚动并打开刷新；草稿托管进 VM；思考气泡动画、居中加载、`EmptyState` 可滚动、气泡限宽 85% + 可长按复制、Markdown 保留有序列表编号（共 18 类 110 例单测）、引用竖线撑满、代码块横滑、步骤整行可点、统计卡 P/C/F 统一配色。⑤ 选择照片与设置页：**按用户确认直接删除副标题「灰掉的是已判定为非食物的照片」**；重开自动刷新、分析中禁关与进度文案、局部立即标记 `processed`、底栏加 `navigationBarsPadding` 与「清除」按钮、`SnackbarHost` 归位、日期 `stickyHeader` 与 `toggleable` 无障碍语义；设置页字段独立 `isError`/`supportingText`、`.imePadding()` 与复用全局 `SnackbarHost`、出生日期整行可点、性别按钮去多余对钩、退出登录二次确认、加载条移顶并补失败重试。
+>
 > **实现进度（0.32，2026-12-05）**：**换用正式应用图标（可颂墨拓，纸底 `#F4EFE6` / 墨色 `#3A2A1F`）**，无行为变更。Android 侧为自适应图标：带拓印纹理的透明前景 `ic_launcher_foreground` + 安卓 13 主题图标用的填实剪影 `ic_launcher_monochrome` + `values/ic_launcher_background` 纸底纯色，可颂外接圆按安卓标准圆（108dp 画布 / 72dp 可见区 / 52dp 直径）居中；模板遗留的 `drawable/ic_launcher_{foreground,background}.xml` 已删除（别再引回，会覆盖成绿色机器人）。网页端新增 `web/ui/public/` 的 favicon / apple-touch-icon / 192·512 图标 / `site.webmanifest`，由 Vite 构建复制进 `web/static/`。详见 §2。
 >
 > **实现进度（0.31，2026-11-25）**：**修复冷启动自动刷新极慢与启动偶发 `HTTP 404` 退回填地址页两个线上问题**。① 冷启动固定只拉最近 7 天（~15 KB，不再被历史上翻过 73–365 天留下的 `earliestLoaded` 拖成 147 KB / 5 秒慢请求），落盘缓存同步裁剪到最近 7 天窗口；`/api/dates` 改为并行拉取不阻塞首屏渲染；冷启动刷新显示顶部转圈指示并防 `loadMore` 抢占 `seq`；置顶锚点升级为「日期 + 首条 assetId」覆盖同日新餐。② 新增 `ProxyRetryInterceptor`（仅对幂等 `GET` 请求，命中 `frps` 半开死连接池吐出的 HTML 404 或 `502/503/504` 时短退避自动重试最多 6 次）与 `probe()` 瞬时 `IOException` 重试；`SetupScreen` 在已保存服务器地址但瞬时连不上时改显简洁的「暂时无法连接服务器 + 重试」，不再误把人踢回首次启动填地址表单。新增 `domain/StartupPolicy.kt` + 6 个单测（共 18 类 109 例）。
@@ -546,6 +548,7 @@ android/
 | 34 | 选择照片：显示全量照片 | §8.5(a) | 是 | ✅ 0.26（已入库的遮罩标「已入库」，其余正常可选；不再显示非食物角标） |
 | 35 | 冷启动 7 天快刷 + 启动 404/反代死连接透明重试 | §3.2 / §8.1 | 是 | ✅ 0.31（冷启动固定拉最近 7 天 + 并行 `/api/dates` + 顶部刷新指示 + 缓存 7 天裁剪 + 同日置顶锚点；`ProxyRetryInterceptor` 透明排空 `frps` HTML 404 死连接池；已配地址连不上时改显重试页不再踢回填地址表单） |
 | 36 | 应用图标（可颂墨拓） | §2 | 是 | ✅ 0.32（自适应图标：拓印前景 + 纸底 `#F4EFE6` + 安卓 13 单色主题剪影；旧密度位图同步替换；模板 drawable 已删除。网页端同批换 favicon / apple-touch-icon / PWA manifest） |
+| 37 | 26 项交互/布局集中修复（含用户确认：删选择照片副标题、详情不显示 `reasoning`） | §3 / §8 / §10 / §16 | 是 | ✅ 0.33（18 类 110 单测全过，`v0.33` 已发版待真机验收） |
 ## 15. 建议实施顺序
 
 1. ✅ 0.1 搭环境与空壳（三 Tab、主题、Base URL、登录、OkHttp + cookie）。里程碑 A：能登录并拉到 /api/data-version。
@@ -557,7 +560,7 @@ android/
 7. ✅ 0.8 选择照片（相册多选 ≤10、按天分页、非食物照片仍可选并加角标）+ 本地上传（系统照片选择器，无 EXIF 时提示改期）。
 8. ✅ 0.10 Calo（会话管理、步骤折叠、产物分流、统计卡、删除确认卡、聊天里的餐卡可进详情）。
 9. ✅ 0.12 轮询刷新（§8.6）；剩收尾。（§8.8 的分享入口与小组件不在首期，别在这里排进去）
-10. ✅ 0.13 交互体验优化：Tab 滑动转场、周/月左右滑动切页、餐卡长按菜单、P/C/F 配色、删日视图顶栏（§14 第 26–27 行）；✅ 0.14 修正转场方向；✅ 0.15 修详情重分析反馈（关表单 + 系统 Toast，§14 第 28 行）；✅ 0.16 修刷新后视口停在旧位置（记录页 + 选择照片页，§14 第 29 行）；✅ 0.25 选择照片页非食物照片恢复可选（§14 第 33 行）；✅ 0.26 相册改为显示全量照片（§14 第 34 行）。首期之外还剩 §8.8（分享入口、桌面小组件）。
+10. ✅ 0.13 交互体验优化：Tab 滑动转场、周/月左右滑动切页、餐卡长按菜单、P/C/F 配色、删日视图顶栏（§14 第 26–27 行）；✅ 0.14 修正转场方向；✅ 0.15 修详情重分析反馈（关表单 + 系统 Toast，§14 第 28 行）；✅ 0.16 修刷新后视口停在旧位置（记录页 + 选择照片页，§14 第 29 行）；✅ 0.25 选择照片页非食物照片恢复可选（§14 第 33 行）；✅ 0.26 相册改为显示全量照片（§14 第 34 行）；✅ 0.33 集中修复 26 项交互/布局问题（§14 第 37 行）。首期之外还剩 §8.8（分享入口、桌面小组件）。
 
 > 实际执行顺序与上面略有出入：0.3 先补了「下拉刷新 + 磁盘缓存」（用户反馈冷启动每次都重新加载才加的），排在第 3 步之后、第 4 步之前；
 > 0.5 又回头补了 0.4 遗留的三处半成品（卡片 🤖 角标、设置页体征、使用中 401 回登录页）；
@@ -576,16 +579,16 @@ android/
 | # | 面 | M3 要求 | 现状 | 位置 |
 |---|---|---|---|---|
 | 1 | 一级 Tab 切换转场 | 点底部导航项必须用 Top level（fade through） | ✅ **0.17 已修**：原先横向滑动（Lateral 的语汇），现为 fade through（旧页 90ms 淡出 → 新页延后 90ms 再 210ms 淡入）；`tabSlide` 与那个方向布尔已删除，别再往回改 | `MainScaffold.kt` 的 `topLevelFadeThrough()` |
-| 2 | 导航栏图标 | 选中 filled、未选中 outlined，对比度 ≥3:1 | 两态同一个 filled 图标 | `MainScaffold.kt` 的 `Tab` 枚举 |
-| 3 | 重复点当前 Tab | 应回到页面顶部 | `if (current != tab.route)` 直接忽略 | 同上 |
+| 2 | 导航栏图标 | 选中 filled、未选中 outlined，对比度 ≥3:1 | ✅ **2026-12-25 已修**：Filled/Outlined 双态（Calo 内联聊天气泡） | `MainScaffold.kt` 的 `Tab` 枚举 |
+| 3 | 重复点当前 Tab | 应回到页面顶部 | ✅ **2026-12-25 已修**：`reselectTick` 触发回顶/回本周本月/回底 | 同上 |
 | 4 | 详情页层级 | 卡片→详情属 Cross-activity / Forward-and-backward | ✅ **0.30 已改独立 `MealDetailActivity`**：彻底移除手写动画，交由 Android 系统 WM Shell 原生接管跨 Activity 预测性返回，自动匹配真机屏幕圆角与系统曲线（§8.4 / §16.4） | `MealDetailActivity.kt` / `MealDetailViewModel.kt` |
 | 5 | 反馈层 | 瞬时反馈用 Snackbar | ✅ **0.24 已修**：详情变同窗口覆盖层后 `SnackbarHost` 压得住，Toast 分支删除并统一走 Snackbar | `RecordsTab.kt` |
-| 6 | 语义色 | 颜色来自 color scheme / 令牌 | 20 处硬编码（盈亏绿红、周图柱色、P/C/F、链接蓝） | `theme/Color.kt` 等 5 个文件 |
-| 7 | 形状 | 圆角走 shape scale（4/8/12/16/28） | 14 处硬编码 `RoundedCornerShape(4/6/8/12)` | 6 个文件 |
-| 8 | 动效 | 用官方动效令牌 | 只有一处手写 `tween(280)` | `MainScaffold.kt` |
+| 6 | 语义色 | 颜色来自 color scheme / 令牌 | ✅ **2026-12-25 已修**：收敛到 `theme/Color.kt` 令牌（`DeficitGreen`/`OverRed`/`ChartBase`/`ChartIntake`/`LinkBlue`/`ConfidenceLow`），`ui/` 零硬编码 `Color(0x` | `theme/Color.kt` |
+| 7 | 形状 | 圆角走 shape scale（4/8/12/16/28） | ✅ **2026-12-25 已修**：`InkcalShapes` 挂进 `MaterialTheme`，`ui/` 零硬编码 `RoundedCornerShape` | `theme/Theme.kt` |
+| 8 | 动效 | 用官方动效令牌 | 待做（当前 `AnimatedContent` 走 M3 90+210ms fade through） | `MainScaffold.kt` |
 | 9 | 自适应 | expanded 断点用 NavigationRail，底部导航栏只用于 compact/medium | 任何窗口尺寸都是底部导航栏 | 同上 |
 
-**已拍板前提**：**只做深色界面，不做浅色**。因此语义色的对比度只需在深色底上达标，`InkcalTheme` 的 `isSystemInDarkTheme()` 分支按此收敛。
+**已拍板前提**：**只做深色界面，不做浅色**。`InkcalTheme` 已于 2026-12-25 锁定深色方案，双 Activity 的 `enableEdgeToEdge` 固定暗色系统栏。
 
 ### 16.2 阶段（每阶段独立验收）
 
