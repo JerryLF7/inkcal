@@ -28,6 +28,9 @@ class AppContainer private constructor(context: Context) {
   /** Calo 与独立详情页写成功后广播，记录页据此重拉。 */
   val dataSignal: DataChangeSignal = DataChangeSignal()
 
+  /** 切换服务器地址成功后广播，各 Tab 据此清空并重拉内存状态。 */
+  val serverChangeSignal: DataChangeSignal = DataChangeSignal()
+
   /** 跨 Activity 全局提示（如详情页删完整餐后立即 finish，由首页 Snackbar 展示结果）。 */
   private val _globalMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
   val globalMessages: SharedFlow<String> = _globalMessages.asSharedFlow()

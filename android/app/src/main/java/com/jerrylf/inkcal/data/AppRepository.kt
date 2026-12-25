@@ -29,6 +29,13 @@ sealed interface ConnState {
   data class Failed(val message: String) : ConnState
 }
 
+/** 登录结果：把「凭证/登录请求失败（留在登录表单）」与「连接探测失败（重试页）」分开。 */
+sealed interface LoginResult {
+  data class Ok(val state: ConnState) : LoginResult
+
+  data class Error(val message: String) : LoginResult
+}
+
 /** 普通请求的读超时。 */
 private const val DEFAULT_READ_TIMEOUT_S = 20L
 
@@ -185,17 +192,17 @@ class AppRepository(
     return ConnState.Failed(lastError?.message ?: lastError?.javaClass?.simpleName ?: "连接失败")
   }
 
-  suspend fun login(user: String, password: String): ConnState = try {
+  suspend fun login(user: String, password: String): LoginResult = try {
     api().login(LoginRequest(user, password))
-    probe()
+    LoginResult.Ok(probe())
   } catch (e: HttpException) {
     when (e.code()) {
-      401 -> ConnState.Failed("账号或密码不正确")
-      429 -> ConnState.Failed("尝试次数过多，等几分钟再试")
-      else -> ConnState.Failed("HTTP ${e.code()}")
+      401 -> LoginResult.Error("账号或密码不正确")
+      429 -> LoginResult.Error("尝试次数过多，等几分钟再试")
+      else -> LoginResult.Error("HTTP ${e.code()}")
     }
   } catch (e: Exception) {
-    ConnState.Failed(e.message ?: e.javaClass.simpleName)
+    LoginResult.Error(e.message ?: e.javaClass.simpleName)
   }
 
   suspend fun logout(): ConnState {
