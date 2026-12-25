@@ -44,6 +44,8 @@ data class PickerUiState(
   val nextCursor: String = "",
   val atEnd: Boolean = false,
   val submitting: Boolean = false,
+  /** 正在提交分析的照片数，用于在底部展示进度文案。 */
+  val submittingCount: Int = 0,
   val message: String? = null,
   val error: String? = null,
   val pendingDateFix: PendingDateFix? = null,
@@ -61,19 +63,47 @@ data class PickerUiState(
  */
 class PickerViewModel(app: Application) : AndroidViewModel(app) {
 
-  private val repo = AppContainer.of(app).repository
+  private val container = AppContainer.of(app)
+  private val repo = container.repository
 
   private val _state = MutableStateFlow(PickerUiState())
   val state: StateFlow<PickerUiState> = _state.asStateFlow()
 
   /** 缩略图仍要经服务端代理取。 */
   val baseUrl: StateFlow<String> =
-    AppContainer.of(app).settingsStore.baseUrl
+    container.settingsStore.baseUrl
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
 
   private var seq = 0
 
   init {
+    viewModelScope.launch {
+      container.serverChangeSignal.tick.collect { tick ->
+        if (tick > 0) {
+          seq++
+          _state.value = PickerUiState()
+        }
+      }
+    }
+  }
+
+  /**
+   * 每次打开选择器时重置游标并重拉第一页，确保刚拍的新照片与最新「已入库」状态立即可见。
+   * 正在分析提交中时不重置，避免丢掉当前提交状态。
+   */
+  fun resetAndReload() {
+    if (_state.value.submitting) return
+    seq++
+    _state.update {
+      it.copy(
+        loading = false,
+        days = emptyList(),
+        selected = emptySet(),
+        nextCursor = "",
+        atEnd = false,
+        error = null,
+      )
+    }
     loadMore()
   }
 
@@ -125,6 +155,8 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
     }
   }
 
+  fun clearSelection() = _state.update { if (it.submitting) it else it.copy(selected = emptySet()) }
+
   fun consumeMessage() = _state.update { it.copy(message = null) }
 
   fun consumeError() = _state.update { it.copy(error = null) }
@@ -149,21 +181,49 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     viewModelScope.launch {
-      _state.update { it.copy(submitting = true, error = null) }
+      _state.update { it.copy(submitting = true, submittingCount = items.size, error = null) }
       try {
         val resp = repo.analyzeAlbumPhotos(items)
         val text = summarize(resp)
-        // 有失败项就用错误态提示（spec §8.5a）
+        val processedIds = buildSet {
+          resp.normalizedResults.forEach { r ->
+            if (r.status == "ok" || r.status == "already_processed") {
+              if (r.assetId.isNotBlank()) add(r.assetId)
+              r.record?.assetId?.takeIf { it.isNotBlank() }?.let(::add)
+            }
+          }
+          // 单张请求后端可能不返回 results/assetId，normalizedResults 兜底构造的 assetId 为空
+          if (
+            items.size == 1 &&
+              resp.normalizedResults.any { it.status == "ok" || it.status == "already_processed" }
+          ) {
+            add(items.first().assetId)
+          }
+        }
+        // 有失败项就用错误态提示（spec §8.5a）；已入库的照片本地立即置灰锁定，防止留在页面里重复选
         _state.update {
+          val updatedDays = markProcessed(it.days, processedIds)
           if ((resp.summary?.failed ?: 0) > 0) {
-            it.copy(submitting = false, selected = emptySet(), error = text)
+            it.copy(
+              submitting = false,
+              submittingCount = 0,
+              days = updatedDays,
+              selected = emptySet(),
+              error = text,
+            )
           } else {
-            it.copy(submitting = false, selected = emptySet(), message = text)
+            it.copy(
+              submitting = false,
+              submittingCount = 0,
+              days = updatedDays,
+              selected = emptySet(),
+              message = text,
+            )
           }
         }
         onDone()
       } catch (e: Exception) {
-        _state.update { it.copy(submitting = false, error = statusMessage(e)) }
+        _state.update { it.copy(submitting = false, submittingCount = 0, error = statusMessage(e)) }
       }
     }
   }
@@ -172,7 +232,7 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
   fun upload(uri: Uri, onDone: () -> Unit) {
     if (_state.value.submitting) return
     viewModelScope.launch {
-      _state.update { it.copy(submitting = true, error = null) }
+      _state.update { it.copy(submitting = true, submittingCount = 1, error = null) }
       try {
         val resolver = getApplication<Application>().contentResolver
         val mime = resolver.getType(uri) ?: "image/jpeg"
@@ -187,6 +247,7 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
             bytes.toRequestBody(mime.toMediaType()),
           )
         val resp = repo.manualUpload(part)
+        val matchedIds = resp.record?.assetId?.takeIf { it.isNotBlank() }?.let(::setOf).orEmpty()
 
         if (resp.dateSource == "fallback") {
           // 没读到拍摄时间，用当天兜底了——让用户确认或改期
@@ -195,6 +256,8 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
           _state.update {
             it.copy(
               submitting = false,
+              submittingCount = 0,
+              days = markProcessed(it.days, matchedIds),
               pendingDateFix = PendingDateFix(assetId, resp.date, label),
               message = "没能读取拍摄日期，暂记在 ${resp.date}",
             )
@@ -203,14 +266,28 @@ class PickerViewModel(app: Application) : AndroidViewModel(app) {
           _state.update {
             it.copy(
               submitting = false,
+              submittingCount = 0,
+              days = markProcessed(it.days, matchedIds),
               message = if (resp.matched) "已加入记录（已匹配到相册原图）" else "已加入记录",
             )
           }
           onDone()
         }
       } catch (e: Exception) {
-        _state.update { it.copy(submitting = false, error = statusMessage(e)) }
+        _state.update { it.copy(submitting = false, submittingCount = 0, error = statusMessage(e)) }
       }
+    }
+  }
+
+  private fun markProcessed(days: List<AlbumDayDto>, processedIds: Set<String>): List<AlbumDayDto> {
+    if (processedIds.isEmpty()) return days
+    return days.map { day ->
+      day.copy(
+        photos =
+          day.photos.map { photo ->
+            if (photo.assetId in processedIds) photo.copy(processed = true) else photo
+          }
+      )
     }
   }
 

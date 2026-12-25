@@ -5,21 +5,22 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
@@ -51,6 +52,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -68,7 +72,7 @@ private const val COLUMNS = 3
 /**
  * 选择照片 / 本地上传，对应 docs/android-app-spec.md §8.5。
  *
- * 相册按天分页（服务端 7 天/页），SigLIP2 判为非食物的照片置灰不可选；
+ * 相册按天分页（服务端 7 天/页），已入库的照片置灰不可选；
  * 「本地图片」走系统照片选择器，交给服务端读 EXIF 定日期。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -88,6 +92,10 @@ fun PhotoPickerScreen(
       if (uri != null) viewModel.upload(uri, onAdded)
     }
 
+  LaunchedEffect(Unit) {
+    viewModel.resetAndReload()
+  }
+
   LaunchedEffect(state.message) {
     state.message?.let {
       snackbarHostState.showSnackbar(it)
@@ -102,7 +110,7 @@ fun PhotoPickerScreen(
   }
 
   Dialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = { if (!state.submitting) onDismiss() },
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
     Surface(modifier = Modifier.fillMaxSize()) {
@@ -110,7 +118,7 @@ fun PhotoPickerScreen(
         TopAppBar(
           title = { Text("选择照片") },
           navigationIcon = {
-            IconButton(onClick = onDismiss) {
+            IconButton(onClick = onDismiss, enabled = !state.submitting) {
               Icon(Icons.Filled.Close, contentDescription = "关闭")
             }
           },
@@ -130,7 +138,7 @@ fun PhotoPickerScreen(
 
         Text(
           text = "已选 ${state.selectedCount} / $MAX_SELECTION" +
-            if (state.overLimit) "（已达上限）" else " · 灰掉的是已判定为非食物的照片",
+            if (state.overLimit) "（已达上限）" else "",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
@@ -152,9 +160,8 @@ fun PhotoPickerScreen(
 
           LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             state.days.forEach { day ->
-              item(key = "day-${day.date}") {
+              stickyHeader(key = "day-${day.date}") {
                 DayHeader(day)
-                LaunchedEffect(day.date) { /* 占位：日期头进入可见区 */ }
               }
               items(day.photos.chunked(COLUMNS), key = { row -> "row-${row.first().assetId}" }) { row ->
                 Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp)) {
@@ -197,20 +204,51 @@ fun PhotoPickerScreen(
 
           SnackbarHost(
             hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 72.dp),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 8.dp),
           )
         }
 
         HorizontalDivider()
-        Button(
-          onClick = { viewModel.submit(onAdded) },
-          enabled = state.selectedCount > 0 && !state.submitting,
-          modifier = Modifier.fillMaxWidth().padding(16.dp),
-        ) {
-          Text(if (state.submitting) "分析中…" else "加入记录（${state.selectedCount}）")
+        Surface(modifier = Modifier.fillMaxWidth()) {
+          Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+            if (state.submitting) {
+              LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+              Text(
+                text =
+                  if (state.submittingCount > 0) {
+                    "正在分析 ${state.submittingCount} 张照片（同一餐会合并为一条记录）…"
+                  } else {
+                    "分析中…"
+                  },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+              )
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "已选 ${state.selectedCount} 张",
+                style = MaterialTheme.typography.bodyMedium,
+              )
+              TextButton(
+                onClick = viewModel::clearSelection,
+                enabled = state.selectedCount > 0 && !state.submitting,
+              ) {
+                Text("清除")
+              }
+              Spacer(modifier = Modifier.weight(1f))
+              Button(
+                onClick = { viewModel.submit(onAdded) },
+                enabled = state.selectedCount > 0 && !state.submitting,
+              ) {
+                Text(if (state.submitting) "分析中…" else "分析")
+              }
+            }
+          }
         }
-
-        if (state.submitting) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
       }
     }
   }
@@ -253,21 +291,26 @@ fun PhotoPickerScreen(
 
 @Composable
 private fun DayHeader(day: AlbumDayDto) {
-  Row(
-    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-    verticalAlignment = Alignment.CenterVertically,
+  Surface(
+    color = MaterialTheme.colorScheme.surface,
+    modifier = Modifier.fillMaxWidth(),
   ) {
-    Text(
-      text = "${TimeFmt.shortDate(day.date)} ${TimeFmt.weekday(day.date)}",
-      style = MaterialTheme.typography.labelLarge,
-      fontWeight = FontWeight.SemiBold,
-      modifier = Modifier.weight(1f),
-    )
-    Text(
-      text = "${day.photos.size} 张",
-      style = MaterialTheme.typography.labelSmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "${TimeFmt.shortDate(day.date)} ${TimeFmt.weekday(day.date)}",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.weight(1f),
+      )
+      Text(
+        text = "${day.photos.size} 张",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
   }
 }
 
@@ -282,17 +325,33 @@ private fun PhotoCell(
   // 相册展示全量照片：已入库的盖灰遮罩 + 「已入库」且不可点；其余（含被 SigLIP2
   // 判成非食物的）一律正常可选——误杀只能靠用户手选纠正，不要再加任何门槛。
   val locked = photo.processed
+  val timeLabel = if (photo.photoTime.length >= 16) TimeFmt.clock(photo.photoTime) else "未知时间"
+  val desc = if (locked) "照片 $timeLabel，已入库" else "照片 $timeLabel"
+  val cellShape = MaterialTheme.shapes.small
   Box(
     modifier =
       modifier
         .padding(2.dp)
         .aspectRatio(1f)
-        .clip(RoundedCornerShape(6.dp))
+        .clip(cellShape)
         .background(MaterialTheme.colorScheme.surfaceVariant)
-        .then(if (locked) Modifier else Modifier.clickable(onClick = onToggle))
+        .then(
+          if (locked) {
+            Modifier.semantics(mergeDescendants = true) { contentDescription = desc }
+          } else {
+            Modifier
+              .semantics(mergeDescendants = true) { contentDescription = desc }
+              .toggleable(
+                value = selected,
+                enabled = true,
+                role = Role.Checkbox,
+                onValueChange = { onToggle() },
+              )
+          }
+        )
         .then(
           if (selected) {
-            Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(6.dp))
+            Modifier.border(3.dp, MaterialTheme.colorScheme.primary, cellShape)
           } else {
             Modifier
           }
@@ -321,7 +380,7 @@ private fun PhotoCell(
         modifier =
           Modifier.align(Alignment.BottomEnd)
             .padding(4.dp)
-            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+            .background(Color.Black.copy(alpha = 0.45f), MaterialTheme.shapes.extraSmall)
             .padding(horizontal = 4.dp),
       )
     }
