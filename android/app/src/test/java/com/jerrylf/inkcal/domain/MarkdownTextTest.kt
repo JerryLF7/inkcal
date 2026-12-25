@@ -25,6 +25,17 @@ class MarkdownTextTest {
   }
 
   @Test
+  fun `有序列表保留数字编号而无序列表统一圆点`() {
+    val blocks = MarkdownText.parse("- 无序一\n* 无序二\n+ 无序三\n1. 第一项\n2. 第二项\n10. 第十项")
+    assertEquals(6, blocks.size)
+    assertTrue(blocks.all { it is MdBlock.Bullet })
+    assertEquals(listOf("•", "•", "•", "1.", "2.", "10."), blocks.map { (it as MdBlock.Bullet).marker })
+    assertEquals("第一项", (blocks[3] as MdBlock.Bullet).spans.single().text)
+    assertEquals("第二项", (blocks[4] as MdBlock.Bullet).spans.single().text)
+    assertEquals("第十项", (blocks[5] as MdBlock.Bullet).spans.single().text)
+  }
+
+  @Test
   fun `标题按井号数分级`() {
     val blocks = MarkdownText.parse("# 一级\n### 三级")
     assertEquals(1, (blocks[0] as MdBlock.Heading).level)
