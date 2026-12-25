@@ -1,22 +1,33 @@
 package com.jerrylf.inkcal.ui.calo
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -42,11 +54,12 @@ import com.jerrylf.inkcal.domain.MdBlock
 import com.jerrylf.inkcal.domain.MarkdownText
 import com.jerrylf.inkcal.domain.ToolArtifact
 import com.jerrylf.inkcal.domain.ToolStep
+import com.jerrylf.inkcal.theme.LinkBlue
+import com.jerrylf.inkcal.theme.MacroCarbs
+import com.jerrylf.inkcal.theme.MacroFat
+import com.jerrylf.inkcal.theme.MacroProtein
 import com.jerrylf.inkcal.ui.records.MealCard
 import kotlin.math.roundToInt
-
-/** 链接色，与网页版一致。 */
-private val LinkBlue = Color(0xFF5B8DEF)
 
 /**
  * 一条 assistant 消息的渲染，对应 spec §10 的「过程层 + 产物层 + 正文」三段式。
@@ -57,11 +70,11 @@ private val LinkBlue = Color(0xFF5B8DEF)
 fun AssistantMessage(
   message: ChatMessageDto,
   baseUrl: String,
-  deleteState: DeleteState?,
-  deleting: Boolean,
+  deleteStates: Map<DeleteCardKey, DeleteState>,
+  deletingIds: Set<DeleteCardKey>,
   onOpenRecord: (RecordDto) -> Unit,
-  onConfirmDelete: () -> Unit,
-  onCancelDelete: () -> Unit,
+  onConfirmDelete: (assetId: String) -> Unit,
+  onCancelDelete: (assetId: String) -> Unit,
 ) {
   val steps = remember(message) { message.toolLog.map(ChatTools::step) }
   val artifacts = remember(message) { ChatTools.artifacts(message.toolLog) }
@@ -77,14 +90,16 @@ fun AssistantMessage(
     artifacts.forEach { artifact ->
       when (artifact.kind) {
         ArtifactKind.STATS -> StatsCard(artifact)
-        ArtifactKind.DELETE_CONFIRM ->
+        ArtifactKind.DELETE_CONFIRM -> {
+          val key = DeleteCardKey(message.id, artifact.confirmAssetId)
           DeleteConfirmCard(
             artifact = artifact,
-            state = deleteState,
-            deleting = deleting,
-            onConfirm = onConfirmDelete,
-            onCancel = onCancelDelete,
+            state = deleteStates[key],
+            deleting = key in deletingIds,
+            onConfirm = { onConfirmDelete(artifact.confirmAssetId) },
+            onCancel = { onCancelDelete(artifact.confirmAssetId) },
           )
+        }
         ArtifactKind.RECORDS ->
           ArtifactRecords(artifact.title, artifact.records, baseUrl, onOpenRecord)
         else ->
@@ -97,9 +112,11 @@ fun AssistantMessage(
     if (message.content.isNotBlank()) {
       Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
       ) {
-        MarkdownText2(message.content, Modifier.padding(10.dp))
+        SelectionContainer {
+          MarkdownText2(message.content, Modifier.padding(10.dp))
+        }
       }
     }
   }
@@ -112,17 +129,35 @@ private fun ToolStepsBlock(steps: List<ToolStep>) {
 
   Surface(
     color = MaterialTheme.colorScheme.surface,
-    shape = RoundedCornerShape(8.dp),
+    shape = MaterialTheme.shapes.small,
     tonalElevation = 1.dp,
   ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-      TextButton(onClick = { expanded = !expanded }) {
-        Text(if (expanded) "已执行 ${steps.size} 步操作 ▴" else "已执行 ${steps.size} 步操作 ▾")
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .clip(MaterialTheme.shapes.small)
+            .clickable { expanded = !expanded }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Text(
+          text = "已执行 ${steps.size} 步操作",
+          style = MaterialTheme.typography.labelLarge,
+          modifier = Modifier.weight(1f),
+        )
+        Icon(
+          imageVector =
+            if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+          contentDescription = if (expanded) "收起步骤" else "展开步骤",
+          tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
       if (expanded) {
         Column(
           modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
-          verticalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
           steps.forEach { StepRow(it) }
         }
@@ -137,11 +172,21 @@ private fun StepRow(step: ToolStep) {
 
   Column(modifier = Modifier.fillMaxWidth()) {
     Row(
-      modifier = Modifier.fillMaxWidth(),
+      modifier =
+        Modifier.fillMaxWidth()
+          .clip(MaterialTheme.shapes.small)
+          .clickable { expanded = !expanded }
+          .padding(vertical = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Text(if (step.ok) "✓" else "✗", style = MaterialTheme.typography.labelMedium)
+      Text(
+        text = if (step.ok) "✓" else "✗",
+        style = MaterialTheme.typography.labelMedium,
+        color =
+          if (step.ok) MaterialTheme.colorScheme.onSurfaceVariant
+          else MaterialTheme.colorScheme.error,
+      )
       Text(
         text = step.title,
         style = MaterialTheme.typography.labelMedium,
@@ -154,9 +199,12 @@ private fun StepRow(step: ToolStep) {
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
-      TextButton(onClick = { expanded = !expanded }) {
-        Text(if (expanded) "收起" else "详情", style = MaterialTheme.typography.labelSmall)
-      }
+      Icon(
+        imageVector =
+          if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+        contentDescription = if (expanded) "收起详情" else "展开详情",
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
     }
     if (expanded) {
       Column(modifier = Modifier.padding(start = 20.dp, bottom = 6.dp)) {
@@ -209,26 +257,39 @@ private fun StatsCard(artifact: ToolArtifact) {
         StatCell("餐数", "${stats.meals}", "", Modifier.weight(1f))
       }
       Row(modifier = Modifier.fillMaxWidth()) {
-        StatCell("蛋白质", "${stats.protein.roundToInt()}", "g", Modifier.weight(1f))
-        StatCell("碳水", "${stats.carbs.roundToInt()}", "g", Modifier.weight(1f))
-        StatCell("脂肪", "${stats.fat.roundToInt()}", "g", Modifier.weight(1f))
+        StatCell("蛋白质", "${stats.protein.roundToInt()}", "g", Modifier.weight(1f), MacroProtein)
+        StatCell("碳水", "${stats.carbs.roundToInt()}", "g", Modifier.weight(1f), MacroCarbs)
+        StatCell("脂肪", "${stats.fat.roundToInt()}", "g", Modifier.weight(1f), MacroFat)
       }
     }
   }
 }
 
 @Composable
-private fun StatCell(label: String, value: String, unit: String, modifier: Modifier = Modifier) {
+private fun StatCell(
+  label: String,
+  value: String,
+  unit: String,
+  modifier: Modifier = Modifier,
+  valueColor: Color = Color.Unspecified,
+) {
   Column(modifier = modifier) {
     Text(
       text = label,
       style = MaterialTheme.typography.labelSmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      color =
+        if (valueColor != Color.Unspecified) valueColor
+        else MaterialTheme.colorScheme.onSurfaceVariant,
     )
     Row(verticalAlignment = Alignment.Bottom) {
-      Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+      Text(
+        text = value,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = valueColor,
+      )
       if (unit.isNotEmpty()) {
-        Text(" $unit", style = MaterialTheme.typography.labelSmall)
+        Text(" $unit", style = MaterialTheme.typography.labelSmall, color = valueColor)
       }
     }
   }
@@ -254,9 +315,7 @@ private fun DeleteConfirmCard(
   Card(
     modifier = Modifier.fillMaxWidth(),
     colors =
-      androidx.compose.material3.CardDefaults.cardColors(
-        containerColor = MaterialTheme.colorScheme.errorContainer
-      ),
+      CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
   ) {
     Column(
       modifier = Modifier.padding(12.dp),
@@ -276,10 +335,11 @@ private fun DeleteConfirmCard(
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
               onClick = onConfirm,
-              enabled = !deleting,
+              enabled = !deleting && artifact.confirmAssetId.isNotBlank(),
               colors =
-                androidx.compose.material3.ButtonDefaults.buttonColors(
-                  containerColor = MaterialTheme.colorScheme.error
+                ButtonDefaults.buttonColors(
+                  containerColor = MaterialTheme.colorScheme.error,
+                  contentColor = MaterialTheme.colorScheme.onError,
                 ),
             ) {
               Text(if (deleting) "删除中…" else "确认删除")
@@ -308,21 +368,24 @@ private fun MarkdownText2(source: String, modifier: Modifier = Modifier) {
         is MdBlock.Code ->
           Surface(
             color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(6.dp),
+            shape = MaterialTheme.shapes.small,
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Text(
-              text = block.text,
-              style = MaterialTheme.typography.labelSmall,
-              fontFamily = FontFamily.Monospace,
-              modifier = Modifier.padding(8.dp),
-            )
+            Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+              Text(
+                text = block.text,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(8.dp),
+              )
+            }
           }
         is MdBlock.Quote ->
-          Row(modifier = Modifier.fillMaxWidth()) {
+          Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
             Box(
               modifier =
-                Modifier.size(width = 3.dp, height = 16.dp)
+                Modifier.width(3.dp)
+                  .fillMaxHeight()
                   .background(MaterialTheme.colorScheme.outline)
             )
             Text(
@@ -333,8 +396,12 @@ private fun MarkdownText2(source: String, modifier: Modifier = Modifier) {
           }
         is MdBlock.Bullet ->
           Row(modifier = Modifier.fillMaxWidth()) {
-            Text("• ", style = MaterialTheme.typography.bodyMedium)
-            Text(text = annotated(block.spans), style = MaterialTheme.typography.bodyMedium)
+            Text("${block.marker} ", style = MaterialTheme.typography.bodyMedium)
+            Text(
+              text = annotated(block.spans),
+              style = MaterialTheme.typography.bodyMedium,
+              modifier = Modifier.weight(1f),
+            )
           }
         is MdBlock.Paragraph ->
           Text(text = annotated(block.spans), style = MaterialTheme.typography.bodyMedium)

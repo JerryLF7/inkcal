@@ -9,6 +9,8 @@ import com.jerrylf.inkcal.data.ChatSessionDto
 import com.jerrylf.inkcal.data.ErrorDto
 import com.jerrylf.inkcal.data.ApiFactory
 import com.jerrylf.inkcal.domain.ChatTools
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -22,6 +24,9 @@ import retrofit2.HttpException
 /** 删除确认卡的状态。**只存本地**，历史消息重开时重新显示为待确认（与网页版一致）。 */
 enum class DeleteState { PENDING, CONFIRMED, CANCELLED }
 
+/** 删除确认卡的唯一键：同一条 assistant 消息里可能有多张删除确认卡。 */
+data class DeleteCardKey(val messageId: Int, val assetId: String)
+
 data class ChatUiState(
   val loading: Boolean = true,
   val sending: Boolean = false,
@@ -30,9 +35,10 @@ data class ChatUiState(
   val sessions: List<ChatSessionDto> = emptyList(),
   val showSessions: Boolean = false,
   val error: String? = null,
+  val info: String? = null,
   val draft: String = "",
-  val deleteStates: Map<Int, DeleteState> = emptyMap(),
-  val deletingIds: Set<Int> = emptySet(),
+  val deleteStates: Map<DeleteCardKey, DeleteState> = emptyMap(),
+  val deletingIds: Set<DeleteCardKey> = emptySet(),
 )
 
 /**
@@ -68,16 +74,41 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
   val baseUrl: StateFlow<String> =
     store.baseUrl.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
 
-  /** baseUrl 变了（换服务器）要重新载入。 */
-  private var loadedBaseUrl: String? = null
+  /** 切换服务器时递增，丢弃旧请求回调避免串台。 */
+  private var serverEpoch = 0
+
+  private var loadJob: Job? = null
 
   init {
     viewModelScope.launch {
-      val base = store.currentBaseUrl()
-      loadedBaseUrl = base
+      val epoch = serverEpoch
       val saved = store.currentChatSessionId()
+      if (epoch != serverEpoch) return@launch
       _state.update { it.copy(sessionId = saved) }
       loadMessages(saved)
+      refreshSessions()
+    }
+    viewModelScope.launch {
+      var seenTick = container.serverChangeSignal.tick.value
+      container.serverChangeSignal.tick.collect { tick ->
+        if (tick > seenTick) {
+          seenTick = tick
+          resetForServerSwitch()
+        }
+      }
+    }
+  }
+
+  private fun resetForServerSwitch() {
+    serverEpoch += 1
+    nextLocalId = 0
+    loadJob?.cancel()
+    _state.value = ChatUiState(loading = true)
+    viewModelScope.launch {
+      val epoch = serverEpoch
+      store.setChatSessionId(null)
+      if (epoch != serverEpoch) return@launch
+      loadMessages(null)
       refreshSessions()
     }
   }
@@ -86,53 +117,83 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
   /** 重新载入当前会话的消息（服务端给最新会话时也会回填 session_id）。 */
   fun loadMessages(sessionId: Int? = _state.value.sessionId) {
-    viewModelScope.launch {
-      _state.update { it.copy(loading = true) }
-      try {
-        val resp = repo.chatMessages(sessionId)
-        _state.update {
-          it.copy(
-            loading = false,
-            sessionId = resp.sessionId,
-            messages = resp.messages,
-            // 服务端回填的 id 也要落盘，否则下次进来又回到"最新会话"
-            deleteStates = emptyMap(),
-          )
+    loadJob?.cancel()
+    val epoch = serverEpoch
+    loadJob =
+      viewModelScope.launch {
+        _state.update { it.copy(loading = true) }
+        try {
+          val resp = repo.chatMessages(sessionId)
+          if (epoch != serverEpoch) return@launch
+          _state.update {
+            it.copy(
+              loading = false,
+              sessionId = resp.sessionId,
+              messages = resp.messages,
+              // 服务端回填的 id 也要落盘，否则下次进来又回到"最新会话"
+              deleteStates = emptyMap(),
+              deletingIds = emptySet(),
+            )
+          }
+          if (resp.sessionId != sessionId) store.setChatSessionId(resp.sessionId)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          if (epoch != serverEpoch) return@launch
+          _state.update { it.copy(loading = false, error = friendly(e)) }
         }
-        if (resp.sessionId != sessionId) store.setChatSessionId(resp.sessionId)
-      } catch (e: Exception) {
-        _state.update { it.copy(loading = false, error = friendly(e)) }
       }
-    }
   }
 
   fun refreshSessions() {
+    val epoch = serverEpoch
     viewModelScope.launch {
       runCatching { repo.chatSessions() }
-        .onSuccess { list -> _state.update { it.copy(sessions = list) } }
+        .onSuccess { list ->
+          if (epoch == serverEpoch) _state.update { it.copy(sessions = list) }
+        }
     }
   }
 
-  fun toggleSessions() = _state.update { it.copy(showSessions = !it.showSessions) }
+  fun toggleSessions() {
+    val opening = !_state.value.showSessions
+    _state.update { it.copy(showSessions = opening) }
+    if (opening) refreshSessions()
+  }
 
   fun selectSession(id: Int) {
+    val epoch = serverEpoch
     viewModelScope.launch {
       store.setChatSessionId(id)
-      _state.update { it.copy(sessionId = id, showSessions = false, messages = emptyList()) }
+      if (epoch != serverEpoch) return@launch
+      _state.update {
+        it.copy(
+          sessionId = id,
+          showSessions = false,
+          messages = emptyList(),
+          deleteStates = emptyMap(),
+          deletingIds = emptySet(),
+        )
+      }
       loadMessages(id)
     }
   }
 
   /** 惰性新建：只清本地状态与保存的 id，不落库。 */
   fun newSession() {
+    loadJob?.cancel()
+    val epoch = serverEpoch
     viewModelScope.launch {
       store.setChatSessionId(null)
+      if (epoch != serverEpoch) return@launch
       _state.update {
         it.copy(
+          loading = false,
           sessionId = null,
           messages = emptyList(),
           showSessions = false,
           deleteStates = emptyMap(),
+          deletingIds = emptySet(),
           error = null,
         )
       }
@@ -145,10 +206,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
   fun consumeError() = _state.update { it.copy(error = null) }
 
+  fun consumeInfo() = _state.update { it.copy(info = null) }
+
   fun send(text: String = _state.value.draft) {
     val message = text.trim()
     if (message.isEmpty() || _state.value.sending) return
 
+    val epoch = serverEpoch
     val optimistic = ChatMessageDto(id = localId(), role = "user", content = message)
     _state.update {
       it.copy(sending = true, draft = "", error = null, messages = it.messages + optimistic)
@@ -158,6 +222,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     viewModelScope.launch {
       try {
         val resp = repo.chatSend(sessionId, message)
+        if (epoch != serverEpoch) return@launch
         if (!resp.ok && resp.reply.isBlank()) {
           // 502：保留 tool_log 让失败步骤也能看到，但正文用错误提示
           rollback(optimistic, message, resp.error ?: "发送失败，请重试")
@@ -183,6 +248,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
           container.dataSignal.bump()
         }
       } catch (e: Exception) {
+        if (epoch != serverEpoch) return@launch
         rollback(optimistic, message, messageFor(e))
       }
     }
@@ -212,28 +278,37 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
   // ── 删除确认卡 ─────────────────────────────────────────────────
 
-  fun cancelDelete(messageId: Int) =
-    _state.update { it.copy(deleteStates = it.deleteStates + (messageId to DeleteState.CANCELLED)) }
+  fun cancelDelete(messageId: Int, assetId: String) {
+    val key = DeleteCardKey(messageId, assetId)
+    _state.update { it.copy(deleteStates = it.deleteStates + (key to DeleteState.CANCELLED)) }
+  }
 
   /**
    * 只有这里会真的发删除请求。**别把它接到 tool_log 上**——那等于让模型直接删数据。
    */
   fun confirmDelete(messageId: Int, assetId: String) {
-    if (assetId.isBlank() || messageId in _state.value.deletingIds) return
-    _state.update { it.copy(deletingIds = it.deletingIds + messageId) }
+    val key = DeleteCardKey(messageId, assetId)
+    if (assetId.isBlank() || key in _state.value.deletingIds) return
+    val epoch = serverEpoch
+    _state.update { it.copy(deletingIds = it.deletingIds + key) }
     viewModelScope.launch {
       try {
         repo.deleteRecord(assetId, mode = "meal")
+        if (epoch != serverEpoch) return@launch
         _state.update {
           it.copy(
-            deletingIds = it.deletingIds - messageId,
-            deleteStates = it.deleteStates + (messageId to DeleteState.CONFIRMED),
+            deletingIds = it.deletingIds - key,
+            deleteStates = it.deleteStates + (key to DeleteState.CONFIRMED),
+            info = "已删除记录",
           )
         }
         container.dataSignal.bump()
       } catch (e: Exception) {
+        if (epoch != serverEpoch) return@launch
         // 卡片保持可重试
-        _state.update { it.copy(deletingIds = it.deletingIds - messageId, error = "删除失败：${messageFor(e)}") }
+        _state.update {
+          it.copy(deletingIds = it.deletingIds - key, error = "删除失败：${messageFor(e)}")
+        }
       }
     }
   }

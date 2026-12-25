@@ -17,6 +17,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
@@ -39,7 +40,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.jerrylf.inkcal.MealDetailActivity
@@ -77,12 +80,18 @@ private const val MONTH_CENTER = 1200
 @Composable
 fun RecordsTab(
   snackbarHostState: SnackbarHostState,
+  reselectTick: Int = 0,
   dayViewModel: RecordsViewModel = viewModel(),
   rangeViewModel: RangeViewModel = viewModel(),
 ) {
-  val today = remember { TimeFmt.hktToday() }
-  val todayMonday = remember { Periods.mondayOf(today) }
-  val todayMonth = remember { Periods.monthStart(today) }
+  // 跨午夜回到前台时刷新「今天」，避免日期标记过期
+  var today by remember { mutableStateOf(TimeFmt.hktToday()) }
+  LifecycleResumeEffect(Unit) {
+    today = TimeFmt.hktToday()
+    onPauseOrDispose {}
+  }
+  val todayMonday = remember(today) { Periods.mondayOf(today) }
+  val todayMonth = remember(today) { Periods.monthStart(today) }
   val scope = rememberCoroutineScope()
 
   var mode by rememberSaveable { mutableStateOf(RecordsMode.Day) }
@@ -111,12 +120,28 @@ fun RecordsTab(
   val baseUrl by dayViewModel.baseUrl.collectAsStateWithLifecycle()
   val decisionsByDate by dayViewModel.decisionsByDate.collectAsStateWithLifecycle()
   val busy by dayViewModel.busy.collectAsStateWithLifecycle()
+  val busyLabel by dayViewModel.busyLabel.collectAsStateWithLifecycle()
   val toast by dayViewModel.toast.collectAsStateWithLifecycle()
   val scrollTarget by dayViewModel.scrollTarget.collectAsStateWithLifecycle()
 
+  // 二次点击底部「记录」Tab：日视图回顶，周/月视图回到本周/本月
+  var scrollToTopTick by remember { mutableIntStateOf(0) }
+  var lastReselectTick by remember { mutableIntStateOf(reselectTick) }
+  LaunchedEffect(reselectTick) {
+    if (reselectTick > 0 && reselectTick != lastReselectTick) {
+      when (mode) {
+        RecordsMode.Day -> scrollToTopTick++
+        RecordsMode.Week -> weekPager.animateScrollToPage(WEEK_CENTER)
+        RecordsMode.Month -> monthPager.animateScrollToPage(MONTH_CENTER)
+      }
+    }
+    lastReselectTick = reselectTick
+  }
+
   // Calo / 详情页写成功、或 §8.6 轮询发现服务端有新数据，这里都要重拉
   val context = LocalContext.current
-  val dataSignal = remember(context) { AppContainer.of(context).dataSignal }
+  val container = remember(context) { AppContainer.of(context) }
+  val dataSignal = container.dataSignal
   val dataTick by dataSignal.tick.collectAsStateWithLifecycle()
   LaunchedEffect(dataTick) {
     if (dataTick > 0) {
@@ -124,6 +149,37 @@ fun RecordsTab(
       dayViewModel.refreshDecisions()
       rangeViewModel.invalidate()
       dayViewModel.refresh(force = true)
+    }
+  }
+
+  // 切换服务器后清空内存缓存并重新拉取
+  val serverSignal = container.serverChangeSignal
+  val serverTick by serverSignal.tick.collectAsStateWithLifecycle()
+  LaunchedEffect(serverTick) {
+    if (serverTick > 0) {
+      dayViewModel.resetForServerSwitch()
+      rangeViewModel.reset()
+      when (mode) {
+        RecordsMode.Week -> rangeViewModel.load(monday, Periods.weekEnd(monday))
+        RecordsMode.Month ->
+          rangeViewModel.load(Periods.monthStart(monthAnchor), Periods.monthEnd(monthAnchor))
+        RecordsMode.Day -> {}
+      }
+    }
+  }
+
+  val requestReanalyze: (RecordDto) -> Unit = { record ->
+    if (busy) {
+      scope.launch { snackbarHostState.showSnackbar("上一个操作正在进行中，请稍候") }
+    } else {
+      reanalyzeTarget = record
+    }
+  }
+  val requestDeleteMeal: (RecordDto) -> Unit = { record ->
+    if (busy) {
+      scope.launch { snackbarHostState.showSnackbar("上一个操作正在进行中，请稍候") }
+    } else {
+      deleteTarget = record
     }
   }
 
@@ -166,6 +222,18 @@ fun RecordsTab(
         }
       }
 
+      if (busy) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+          Text(
+            text = busyLabel ?: "操作进行中…",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+          )
+        }
+      }
+
       when (mode) {
         RecordsMode.Day -> {}
         RecordsMode.Week -> {
@@ -195,15 +263,29 @@ fun RecordsTab(
       }
 
       Box(modifier = Modifier.weight(1f)) {
-        when (mode) {
+        if (busy) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+          Text(
+            text = busyLabel ?: "操作进行中…",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+          )
+        }
+      }
+
+      when (mode) {
           RecordsMode.Day ->
             RecordsScreen(
               viewModel = dayViewModel,
               scrollTarget = scrollTarget,
               onScrollHandled = dayViewModel::consumeScrollTarget,
               onOpenDetail = openMealDetail,
-              onReanalyze = { reanalyzeTarget = it },
-              onDeleteMeal = { deleteTarget = it },
+              onReanalyze = requestReanalyze,
+              onDeleteMeal = requestDeleteMeal,
+              today = today,
+              scrollToTopTick = scrollToTopTick,
             )
 
           RecordsMode.Week ->
@@ -216,13 +298,13 @@ fun RecordsTab(
                 decisionsByDate = decisionsByDate,
                 onEnsureDecisions = dayViewModel::ensureDecisions,
                 onOpenDetail = openMealDetail,
-                onReanalyze = { reanalyzeTarget = it },
-                onDeleteMeal = { deleteTarget = it },
+                onReanalyze = requestReanalyze,
+                onDeleteMeal = requestDeleteMeal,
               )
             }
 
           RecordsMode.Month ->
-            HorizontalPager(state = monthPager, modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)) { page ->
+            HorizontalPager(state = monthPager, modifier = Modifier.fillMaxSize()) { page ->
               MonthView(
                 viewModel = rangeViewModel,
                 monthAnchor = Periods.addMonths(todayMonth, (page - MONTH_CENTER).toLong()),
@@ -322,8 +404,7 @@ fun RecordsTab(
   }
 }
 
-/** 周/月共用的标题栏：标题 + 前后箭头 +（不在本周/本月时）回到今天。 */
-@OptIn(ExperimentalMaterial3Api::class)
+/** 周/月共用的标题栏：标题严格水平居中，左右各放箭头与（不在本周/本月时的）「今天」。 */
 @Composable
 private fun ArrowHeader(
   title: String,
@@ -333,34 +414,47 @@ private fun ArrowHeader(
   onNext: () -> Unit,
   onToday: (() -> Unit)?,
 ) {
-  Row(
-    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-    verticalAlignment = Alignment.CenterVertically,
+  val centerPad = if (onToday != null) 108.dp else 52.dp
+  Box(
+    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
   ) {
-    IconButton(onClick = onPrev) {
+    IconButton(
+      onClick = onPrev,
+      modifier = Modifier.align(Alignment.CenterStart),
+    ) {
       Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "上一页")
     }
-    Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+      modifier = Modifier.align(Alignment.Center).padding(horizontal = centerPad),
+      horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
       Text(
         text = title,
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
       )
       if (subtitle != null) {
         Text(
           text = subtitle,
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
       }
     }
-    if (onToday != null) {
-      TextButton(onClick = onToday) { Text("今天") }
-    } else {
-      Box(modifier = Modifier.padding(horizontal = 12.dp))
-    }
-    IconButton(onClick = onNext, enabled = canGoForward) {
-      Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "下一页")
+    Row(
+      modifier = Modifier.align(Alignment.CenterEnd),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      if (onToday != null) {
+        TextButton(onClick = onToday) { Text("今天") }
+      }
+      IconButton(onClick = onNext, enabled = canGoForward) {
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "下一页")
+      }
     }
   }
 }

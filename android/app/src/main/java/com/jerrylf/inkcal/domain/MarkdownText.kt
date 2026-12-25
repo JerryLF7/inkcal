@@ -12,7 +12,7 @@ data class MdSpan(
 /** 块级结构。刻意不产出 Compose 的 AnnotatedString，domain 要保持纯 Kotlin 可测。 */
 sealed interface MdBlock {
   data class Paragraph(val spans: List<MdSpan>) : MdBlock
-  data class Bullet(val spans: List<MdSpan>) : MdBlock
+  data class Bullet(val spans: List<MdSpan>, val marker: String = "•") : MdBlock
   data class Heading(val level: Int, val spans: List<MdSpan>) : MdBlock
   data class Quote(val spans: List<MdSpan>) : MdBlock
   data class Code(val text: String) : MdBlock
@@ -52,16 +52,24 @@ object MarkdownText {
       if (line.isBlank()) continue
 
       val trimmed = line.trimStart()
+      val bulletMatch = BULLET.find(trimmed)
       when {
         trimmed.startsWith("#") -> {
           val level = trimmed.takeWhile { it == '#' }.length.coerceAtMost(6)
           blocks += MdBlock.Heading(level, inline(trimmed.drop(level).trim()))
         }
         trimmed.startsWith("> ") -> blocks += MdBlock.Quote(inline(trimmed.removePrefix("> ")))
-        // 注意用 containsMatchIn：Regex.matches 要求**整个字符串**匹配，
+        // 注意用 find：Regex.matches 要求**整个字符串**匹配，
         // 而这里只锚了行首的项目符号，用 matches 会永远判不出列表。
-        BULLET.containsMatchIn(trimmed) ->
-          blocks += MdBlock.Bullet(inline(BULLET.replaceFirst(trimmed, "").trim()))
+        bulletMatch != null -> {
+          val rawMarker = bulletMatch.groupValues[1]
+          val marker = if (rawMarker.endsWith(".")) rawMarker else "•"
+          blocks +=
+            MdBlock.Bullet(
+              spans = inline(trimmed.substring(bulletMatch.range.last + 1).trim()),
+              marker = marker,
+            )
+        }
         else -> blocks += MdBlock.Paragraph(inline(trimmed))
       }
     }

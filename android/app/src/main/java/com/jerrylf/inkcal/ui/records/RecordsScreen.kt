@@ -3,6 +3,7 @@ package com.jerrylf.inkcal.ui.records
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,6 +53,8 @@ fun RecordsScreen(
   onOpenDetail: (RecordDto) -> Unit,
   onReanalyze: (RecordDto) -> Unit,
   onDeleteMeal: (RecordDto) -> Unit,
+  today: String = remember { TimeFmt.hktToday() },
+  scrollToTopTick: Int = 0,
 ) {
   val state by viewModel.state.collectAsStateWithLifecycle()
   val bmr by viewModel.bmr.collectAsStateWithLifecycle()
@@ -59,7 +62,6 @@ fun RecordsScreen(
   val decisionsByDate by viewModel.decisionsByDate.collectAsStateWithLifecycle()
 
   val listState = rememberLazyListState()
-  val today = remember { TimeFmt.hktToday() }
 
   // ── 刷新后把视口留在顶部（2026-10-15 bug 修复；2026-11-25 补同日新记录）────
   // 冷启动先画缓存、随后被网络数据整体替换，新记录被插到列表最前面。LazyColumn
@@ -82,6 +84,16 @@ fun RecordsScreen(
       listState.scrollToItem(0)
     }
     lastTopKey = topKey
+  }
+
+  // 二次点击底部「记录」Tab：回到列表顶部
+  LaunchedEffect(scrollToTopTick) {
+    if (scrollToTopTick > 0) {
+      userLeftTop = false
+      if (state.groups.isNotEmpty() || listState.layoutInfo.totalItemsCount > 0) {
+        listState.animateScrollToItem(0)
+      }
+    }
   }
 
   // 每个日期头在扁平列表里的下标，月视图跳转时按它定位
@@ -116,6 +128,18 @@ fun RecordsScreen(
   }
 
   Column(modifier = Modifier.fillMaxSize()) {
+    state.jumpingToDate?.let { targetDate ->
+      Column(modifier = Modifier.fillMaxWidth()) {
+        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        Text(
+          text = "正在跳转到 ${TimeFmt.shortDate(targetDate)}…",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        )
+      }
+    }
+
     // 没有标题栏（2026-10-04 拍板）：原先顶栏显示的日期与吸顶 DateSeparator 恒等——
     // 两者都取"首个可见项所属的日期组"，而 stickyHeader 保证只要该组还有卡片可见、
     // 那行日期就钉在顶部。分隔线还多带 kcal / PCF / 缺口 chip，所以顶栏纯冗余，
@@ -126,7 +150,11 @@ fun RecordsScreen(
         onRefresh = viewModel::refresh,
         modifier = Modifier.fillMaxSize(),
       ) {
-        LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+          state = listState,
+          modifier = Modifier.fillMaxSize(),
+          contentPadding = PaddingValues(bottom = 16.dp),
+        ) {
           state.error?.let { message ->
             item(key = "error") {
               ErrorBanner(message = message, onRetry = viewModel::refresh)
@@ -177,7 +205,7 @@ fun RecordsScreen(
                     onOpenDetail = { onOpenDetail(record) },
                     onReanalyze = { onReanalyze(record) },
                     onDeleteMeal = { onDeleteMeal(record) },
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                   )
                 }
               }
@@ -185,7 +213,9 @@ fun RecordsScreen(
 
           if (state.loadingMore) {
             item(key = "loading-more") {
-              LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+              LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+              )
             }
           }
           if (state.atEnd && state.groups.isNotEmpty()) {
@@ -195,7 +225,7 @@ fun RecordsScreen(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
               )
             }
           }
@@ -220,7 +250,7 @@ private fun LazyItemScope.CenteredMessage(content: @Composable () -> Unit) {
 @Composable
 private fun ErrorBanner(message: String, onRetry: () -> Unit) {
   Row(
-    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
     horizontalArrangement = Arrangement.spacedBy(8.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {

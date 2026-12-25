@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 
 data class SettingsUiState(
   val loading: Boolean = true,
+  val loadError: String? = null,
   val height: String = "",
   val weight: String = "",
   val birthdate: String = "",
@@ -42,18 +43,31 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
   private val _state = MutableStateFlow(SettingsUiState())
   val state: StateFlow<SettingsUiState> = _state.asStateFlow()
 
+  private var loadSeq = 0
+
   init {
     load()
+    viewModelScope.launch {
+      container.serverChangeSignal.tick.collect { tick ->
+        if (tick > 0) {
+          _state.value = SettingsUiState(loading = true)
+          load()
+        }
+      }
+    }
   }
 
   fun load() {
+    val mine = ++loadSeq
     viewModelScope.launch {
-      _state.update { it.copy(loading = true) }
+      _state.update { it.copy(loading = true, loadError = null) }
       runCatching { repo.settings() }
         .onSuccess { s ->
+          if (mine != loadSeq) return@launch
           _state.update {
             it.copy(
               loading = false,
+              loadError = null,
               height = s.userHeight,
               weight = s.userWeight,
               birthdate = s.userBirthdate,
@@ -64,7 +78,8 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
           }
         }
         .onFailure { e ->
-          _state.update { it.copy(loading = false, message = "读取设置失败：${e.message}") }
+          if (mine != loadSeq) return@launch
+          _state.update { it.copy(loading = false, loadError = "读取设置失败：${e.message}") }
         }
     }
   }
@@ -83,7 +98,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 
   fun save() {
     val current = _state.value
-    if (current.saving || current.validationError != null) return
+    if (current.saving || current.loading || current.validationError != null) return
 
     viewModelScope.launch {
       _state.update { it.copy(saving = true) }
